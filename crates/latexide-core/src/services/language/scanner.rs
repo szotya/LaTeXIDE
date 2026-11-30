@@ -17,7 +17,7 @@ struct Group { full: Span, content: Span, closed: bool, commands: bool }
 struct Scanner<'a, H: AnalysisHost + ?Sized> {
     text: &'a str, file: &'a SnapshotFile, snapshot: &'a WorkspaceSnapshot,
     host: &'a H, budget: &'a AnalysisBudget, work: &'a mut Work, root: &'a str,
-    at: Mark, next_check: usize, stop: bool, parsed: Parsed,
+    at: Mark, next_check: usize, stop: bool, document: bool, document_end: Option<u32>, parsed: Parsed,
 }
 impl<H: AnalysisHost + ?Sized> Scanner<'_, H> {
     fn peek(&self) -> Option<char> { self.text[self.at.byte..].chars().next() }
@@ -214,6 +214,10 @@ impl<H: AnalysisHost + ?Sized> Scanner<'_, H> {
         let Some(group) = self.group('{', '}')? else { self.incomplete(command)?; return Ok(false); };
         if !group.closed { self.incomplete(command)?; return Ok(false); }
         let env = self.source(group.content).trim();
+        if env == "document" && !self.document {
+            self.document = true;
+            return Ok(true);
+        }
         if !matches!(env, "verbatim" | "verbatim*" | "Verbatim" | "lstlisting" | "minted" | "comment") {
             self.diagnostic(command, "unexpanded_command", "Environment semantics are outside this structural slice.", Coverage::Partial)?;
             return Ok(false);
@@ -241,6 +245,16 @@ impl<H: AnalysisHost + ?Sized> Scanner<'_, H> {
                             self.definition(&name, span)?,
                         "verb" => self.verb(span)?,
                         "begin" => if !self.environment(span)? { break; },
+                        "end" if self.document => {
+                            let Some(group) = self.group('{', '}')? else { self.incomplete(span)?; break; };
+                            if !group.closed { self.incomplete(span)?; break; }
+                            if self.source(group.content).trim() == "document" {
+                                self.document_end = Some(span.start.units);
+                                break;
+                            }
+                            self.diagnostic(span, "unknown_tex", "Unmatched environment end; discovery stops.", Coverage::Unknown)?;
+                            break;
+                        }
                         n if n.starts_with("if") || matches!(n, "else" | "fi" | "unless") => {
                             self.diagnostic(span, "conditional_tex", "Conditional TeX is not expanded; the remainder of this file is not discovered.", Coverage::Partial)?;
                             break;
@@ -285,7 +299,13 @@ pub(super) fn parse<H: AnalysisHost + ?Sized>(
 ) -> Result<Parsed, LanguageError> {
     let text = file.text().map_err(|_| LanguageError::StaleSnapshot)?;
     let mut scanner = Scanner { text, file, snapshot, host, budget, work, root, at: Mark::default(), next_check: 0, stop: false,
-        parsed: Parsed { events: Vec::new(), diagnostics: Vec::new(), coverage: Coverage::Complete } };
+        document: false, document_end: None,
+        parsed: Parsed { events: Vec::new(), diagnostics: Vec::new(), coverage: Coverage::Complete,
+            frontier: ScanFrontier { end_utf16: 0, complete: false } } };
     scanner.scan()?;
+    scanner.parsed.frontier = ScanFrontier {
+        end_utf16: scanner.document_end.unwrap_or(scanner.at.units),
+        complete: scanner.document_end.is_some() || scanner.at.byte == text.len(),
+    };
     Ok(scanner.parsed)
 }

@@ -66,6 +66,10 @@ impl<'owner, O: WorkspaceOwner + ?Sized, F: Fn(Checkpoint) -> CallContext>
     {
         LanguageService::new(self).analyze(&self.snapshot, root, budget)
     }
+
+    pub(crate) fn analyze_detailed(&self, root: String, budget: AnalysisBudget)
+        -> Result<super::DetailedAnalysis, LanguageError>
+    { LanguageService::new(self).analyze_detailed(&self.snapshot, root, budget) }
 }
 
 impl<O: WorkspaceOwner + ?Sized, F: Fn(Checkpoint) -> CallContext>

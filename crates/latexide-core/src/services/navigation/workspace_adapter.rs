@@ -229,6 +229,23 @@ pub fn revalidate_analysis_anchor(workspace: &mut Workspace, control: &Workspace
     Ok(verified)
 }
 
+/// One immutable full-frame validation per batch, with every anchor checked
+/// against that exact frame and a final whole-frame/control check retained.
+pub(super) fn revalidate_analysis_anchors(workspace: &mut Workspace, control: &WorkspaceControl<'_>,
+    limits: &SnapshotLimits, captured: &CapturedWorkspaceSnapshot, anchors: &[&SourceAnchor])
+    -> Result<Vec<VerifiedAnchor>, AdapterError>
+{
+    let current = current_analysis(workspace, control, limits, captured)?;
+    let mut verified = Vec::with_capacity(anchors.len());
+    for anchor in anchors {
+        guard(control, Some(&current.snapshot.id), true)?;
+        verified.push(checked_anchor(captured, &current, anchor, true)?);
+    }
+    workspace.revalidate_analysis_snapshot(current.snapshot()).map_err(|_|AdapterError::StaleSnapshot)?;
+    guard(control, Some(&current.snapshot.id), true)?;
+    Ok(verified)
+}
+
 /// Literal search through the existing port over the actual complete analysis
 /// capture. No disk crawler, source store, or fabricated hits live in this adapter.
 pub fn search_analysis_workspace(workspace: &mut Workspace, control: &WorkspaceControl<'_>, limits: &SnapshotLimits,

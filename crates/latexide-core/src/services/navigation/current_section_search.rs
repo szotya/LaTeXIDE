@@ -1,7 +1,7 @@
 //! A range consumer of the existing current-section and literal search provider.
 use super::{NavigationService,workspace_adapter::{self as api,AdapterError,
     CapturedWorkspaceSnapshot,CurrentSection,OutlineError,OutlineKind,
-    WorkspaceControl,WorkspaceOutline}};
+    OutlineTitle,UnsupportedTitle,WorkspaceControl,WorkspaceOutline}};
 use crate::Workspace;
 use latexide_contracts::{SnapshotLimits,SourceAnchor,Utf16Range,
     navigation::{SearchError,SearchHit,SearchQuery}};
@@ -51,10 +51,16 @@ pub(super) fn search<'a>(workspace:&mut Workspace,control:&WorkspaceControl<'_>,
     let mut end=u32::try_from(text.encode_utf16().count()).map_err(|_|SectionSearchError::InvalidWindow)?;
     for item in outline.items().iter().skip(section.index+1) {
         if item.path==path && level(item.kind).is_some_and(|n|n<=current_level) {
+            if item.title == OutlineTitle::Unsupported(UnsupportedTitle::RedefinedCommand) {
+                return Err(SectionSearchError::InvalidWindow);
+            }
             item.command_anchor.validate_in(snapshot).map_err(|_|SectionSearchError::InvalidWindow)?;
             end=item.command_anchor.range.start;break;
         }
     }
+    let (frontier,complete)=outline.scan_frontier(path).ok_or(SectionSearchError::InvalidWindow)?;
+    if !complete && end>frontier { return Err(SectionSearchError::InvalidWindow); }
+    if complete { end=end.min(frontier); }
     let length=end.checked_sub(start).ok_or(SectionSearchError::InvalidWindow)?;
     let start_byte=api::byte_at(text,start).ok_or(SectionSearchError::InvalidWindow)?;
     let prefix=&text[..start_byte];

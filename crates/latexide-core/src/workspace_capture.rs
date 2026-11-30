@@ -305,10 +305,21 @@ impl Workspace {
         document_id: &str) -> Result<CapturedSaveBaselines>
     {
         self.revalidate_transaction_snapshot(expected)?;
+        Ok(self.current_save_baselines(document_id))
+    }
+
+    pub(crate) fn save_baselines_batch_for_capture(&self, expected: &WorkspaceSnapshot,
+        document_ids: &[&str]) -> Result<BTreeMap<String,CapturedSaveBaselines>>
+    {
+        self.revalidate_transaction_snapshot(expected)?;
+        Ok(document_ids.iter().map(|id|((*id).to_owned(),self.current_save_baselines(id))).collect())
+    }
+
+    fn current_save_baselines(&self, document_id: &str) -> CapturedSaveBaselines {
         let Some(document) = self.documents.get(document_id) else {
-            return Ok(CapturedSaveBaselines {
+            return CapturedSaveBaselines {
                 qualified_vfs_baseline: None, successful_save_ack: None,
-            });
+            };
         };
         let owner = self.capture.owner_id();
         // Deliberately do not compare this historical record to mutable
@@ -339,7 +350,24 @@ impl Workspace {
                     content_sha256: target.logical_sha256.clone(),
                 })
             });
-        Ok(CapturedSaveBaselines { qualified_vfs_baseline, successful_save_ack })
+        CapturedSaveBaselines { qualified_vfs_baseline, successful_save_ack }
+    }
+
+    // Explicit Open/reopen and recovery adoption establish only a verified
+    // saved disk baseline. They never create a successful explicit-Save event.
+    pub(super) fn qualify_open_baseline(&mut self, id: &str) {
+        let Some(document)=self.documents.get(id) else { return; };
+        let Some(identity)=document.disk_identity else { return; };
+        let physical=document.bytes_for(&document.saved_text);
+        if confirm_disk(&document.path,identity,physical.len(),&raw_digest(&physical)).is_none() { return; }
+        let owner=self.capture.owner_id();
+        self.capture.vfs_baselines.insert(id.to_owned(),QualifiedBaseline {
+            owner,path:document.path.clone(),revision:document.revision,
+            baseline:crate::services::vfs::DiskBaseline {
+                identity:format!("unix:{}:{}",identity.0,identity.1),
+                content_sha256:raw_digest(document.saved_text.as_bytes()),
+            },
+        });
     }
 
     // Compatibility projections share the canonical policy; neither mints ACKs.

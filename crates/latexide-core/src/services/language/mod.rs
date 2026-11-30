@@ -48,8 +48,20 @@ fn guard<H: AnalysisHost + ?Sized>(
     if context.cancelled || context.elapsed_ms >= budget.deadline_ms
         || context.deadline_ms.is_some_and(|end| context.elapsed_ms >= end)
     { return Err(LanguageError::Cancelled); }
-    if context.active_snapshot.as_deref() != Some(snapshot.id.as_str()) || !host.is_current(snapshot) {
+    if context.active_snapshot.as_deref() != Some(snapshot.id.as_str()) {
         return Err(LanguageError::StaleSnapshot);
+    }
+    // Scalar checkpoints observe cancellation/time without re-reading the whole
+    // project. Full freshness is mandatory at admission and before publication.
+    if matches!(at, Checkpoint::Start | Checkpoint::Publish) {
+        if !host.is_current(snapshot) { return Err(LanguageError::StaleSnapshot); }
+        let after = host.context(at);
+        if after.cancelled || after.elapsed_ms >= budget.deadline_ms
+            || after.deadline_ms.is_some_and(|end| after.elapsed_ms >= end)
+        { return Err(LanguageError::Cancelled); }
+        if after.active_snapshot.as_deref() != Some(snapshot.id.as_str()) {
+            return Err(LanguageError::StaleSnapshot);
+        }
     }
     Ok(())
 }
@@ -66,7 +78,15 @@ enum Event {
     Symbol(ScopedSymbol),
     Include { literal: String, append_tex: bool, anchor: SourceAnchor },
 }
-struct Parsed { events: Vec<Event>, diagnostics: Vec<SourceDiagnostic>, coverage: Coverage }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ScanFrontier { pub end_utf16: u32, pub complete: bool }
+pub(crate) struct DetailedAnalysis {
+    pub result: AnalysisResult, pub frontiers: BTreeMap<String, ScanFrontier>,
+}
+struct Parsed {
+    events: Vec<Event>, diagnostics: Vec<SourceDiagnostic>, coverage: Coverage,
+    frontier: ScanFrontier,
+}
 enum Task { Enter(usize), Exit(usize), Event(Event) }
 
 fn merge_coverage(current: &mut Coverage, other: Coverage) {
@@ -110,9 +130,9 @@ fn target(files: &BTreeMap<String, usize>, job_dir: &str, literal: &str, append_
             .then(|| files.get(&format!("{path}.tex")).copied()).flatten()
     })
 }
-impl<H: AnalysisHost + ?Sized> LanguagePort for LanguageService<'_, H> {
-    fn analyze(&self, snapshot: &WorkspaceSnapshot, root: String, budget: AnalysisBudget)
-        -> Result<AnalysisResult, LanguageError>
+impl<H: AnalysisHost + ?Sized> LanguageService<'_, H> {
+    pub(crate) fn analyze_detailed(&self, snapshot: &WorkspaceSnapshot, root: String, budget: AnalysisBudget)
+        -> Result<DetailedAnalysis, LanguageError>
     {
         guard(self.host, snapshot, &budget, Checkpoint::Start)?;
         let files = validate_snapshot(self.host, snapshot, &budget)?;
@@ -125,6 +145,7 @@ impl<H: AnalysisHost + ?Sized> LanguagePort for LanguageService<'_, H> {
             snapshot_id: snapshot.id.clone(), symbols: Vec::new(), diagnostics: Vec::new(), coverage: Coverage::Complete,
         };
         let mut work = Work::default();
+        let mut frontiers = BTreeMap::new();
         let mut active = BTreeSet::new();
         let mut visited = BTreeSet::new();
         let mut pending = vec![Task::Enter(root_index)];
@@ -135,6 +156,7 @@ impl<H: AnalysisHost + ?Sized> LanguagePort for LanguageService<'_, H> {
                     if !visited.insert(index) { continue; }
                     active.insert(index);
                     let parsed = scanner::parse(snapshot, &snapshot.files[index], &root, self.host, &budget, &mut work)?;
+                    frontiers.insert(snapshot.files[index].path.clone(), parsed.frontier);
                     merge_coverage(&mut result.coverage, parsed.coverage);
                     result.diagnostics.extend(parsed.diagnostics);
                     pending.push(Task::Exit(index));
@@ -162,6 +184,61 @@ impl<H: AnalysisHost + ?Sized> LanguagePort for LanguageService<'_, H> {
         }
         // Mandatory final rejection point; no result escapes on stale/cancel/deadline.
         guard(self.host, snapshot, &budget, Checkpoint::Publish)?;
-        Ok(result)
+        Ok(DetailedAnalysis { result, frontiers })
+    }
+}
+impl<H: AnalysisHost + ?Sized> LanguagePort for LanguageService<'_, H> {
+    fn analyze(&self, snapshot: &WorkspaceSnapshot, root: String, budget: AnalysisBudget)
+        -> Result<AnalysisResult, LanguageError>
+    { self.analyze_detailed(snapshot, root, budget).map(|data| data.result) }
+}
+
+#[cfg(test)]
+mod publication_review_tests {
+    use super::*;
+    use std::cell::Cell;
+    struct Host { id: String, full: Cell<usize>, scans: Cell<usize>, late: u8 }
+    impl AnalysisHost for Host {
+        fn context(&self, at: Checkpoint) -> CallContext {
+            if at==Checkpoint::Scan { self.scans.set(self.scans.get()+1); }
+            CallContext { active_snapshot:Some(self.id.clone()),
+                cancelled:self.full.get()==2 && self.late==1,
+                elapsed_ms:if self.full.get()==2 && self.late==2 {100}else{0},
+                ..CallContext::default() }
+        }
+        fn is_current(&self, _: &WorkspaceSnapshot) -> bool {
+            self.full.set(self.full.get()+1);true
+        }
+    }
+    fn snapshot(text: &str) -> WorkspaceSnapshot {
+        WorkspaceSnapshot {id:"review-owned-capture".into(),epoch:1,files:vec![SnapshotFile {
+            path:"main.tex".into(),revision:Some(0),utf8:text.as_bytes().to_vec(),dirty:false,
+            content_sha256:logical_sha256(text.as_bytes()),
+        }]}
+    }
+    #[test]
+    fn publication_guard_rechecks_late_cancel_deadline_without_scalar_project_reads() {
+        let snapshot=snapshot(&"x".repeat(16384));
+        for late in 0..3 {
+            let host=Host {id:snapshot.id.clone(),full:Cell::new(0),scans:Cell::new(0),late};
+            let result=LanguageService::new(&host).analyze(&snapshot,"main.tex".into(),
+                AnalysisBudget {max_files:1,max_bytes:32768,deadline_ms:100});
+            if late==0 {assert!(result.is_ok());}else{assert_eq!(result,Err(LanguageError::Cancelled));}
+            assert_eq!(host.full.get(),2);assert!(host.scans.get()>=64);
+        }
+    }
+    #[test]
+    fn publication_scan_frontier_distinguishes_document_end_and_opaque_environment() {
+        for (text,complete) in [("\\begin{document}\\section{Intro}body\\end{document}ignored",true),
+            ("\\section{A}\\begin{itemize}\\section{B}needle",false)] {
+            let snapshot=snapshot(text);
+            let host=Host {id:snapshot.id.clone(),full:Cell::new(0),scans:Cell::new(0),late:0};
+            let data=LanguageService::new(&host).analyze_detailed(&snapshot,"main.tex".into(),
+                AnalysisBudget {max_files:1,max_bytes:4096,deadline_ms:100}).unwrap();
+            let frontier=data.frontiers["main.tex"];
+            assert_eq!(frontier.complete,complete);
+            assert!(frontier.end_utf16<(text.encode_utf16().count() as u32));
+            assert!(data.result.diagnostics.iter().any(|d|d.code=="unexpanded_command"));
+        }
     }
 }

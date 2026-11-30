@@ -68,6 +68,13 @@ class P18CIContract(unittest.TestCase):
         for ids in ([],CORE_IDS[:-1],CORE_IDS+[CORE_IDS[0]],["foreign_method"]):
             with self.subTest(ids=ids),self.assertRaises(ValueError):gate.validate_workspace_log(self.log(core_ids=ids))
 
+    def test_should_panic_qualifier_preserves_canonical_id_and_outcome_guards(self):
+        gate=self.gate();qualified=self.log().replace('test '+CORE_IDS[0]+' ...','test '+CORE_IDS[0]+' - should panic ...')
+        self.assertEqual(gate.validate_workspace_log(qualified),CORE_IDS+IDS)
+        for state in ['ignored','FAILED']:
+            raw=self.log(core_ids=CORE_IDS+['inert - should panic']).replace('test inert - should panic ... ok','test inert - should panic ... '+state)
+            with self.subTest(state=state),self.assertRaises(ValueError):gate.validate_workspace_log(raw)
+
     def fixture(self, gate, root):
         """Opaque image/identity bytes exercise readers; no Rust, TeX or process runs."""
         prefix=root/'toolkit/texlive';prefix.mkdir(parents=True)
@@ -111,6 +118,9 @@ class P18CIContract(unittest.TestCase):
             root=Path(directory).resolve();env,_,images,rows,raw,bind=self.fixture(gate,root)
             observed=gate.validate_fixture_runs(root,env,raw,CORE_IDS+IDS,images,cargo_parent=4000,binder=bind)
             self.assertEqual(set(observed),{('core-unit',2),('core-unit',3),('security-policy',2),('security-policy',3)})
+            for row in observed.values():
+                body=row['identity_raw'].encode();self.assertEqual(hashlib.sha256(body).hexdigest(),row['identity_file']['sha256'])
+                self.assertEqual(body,('\t'.join(row['identity'][key] for key in gate.IDENTITY_FIELDS)+'\n').encode())
             self.assertEqual(len({row['run_path'] for row in rows}),4)
             before={p:hashlib.sha256(p.read_bytes()).hexdigest() for p in root.glob('phase*/artifacts/*/RUN-IDENTITY.tsv')}
             for row in rows:
@@ -136,6 +146,7 @@ class P18CIContract(unittest.TestCase):
             root=Path(directory).resolve();env,_,images,rows,raw,bind=self.fixture(gate,root)
             old='\t'.join(rows[0][key] for key in gate.IDENTITY_FIELDS)
             row={**rows[0],'binary_path':rows[2]['binary_path']};new='\t'.join(row[key] for key in gate.IDENTITY_FIELDS)
+            (Path(rows[0]['run_path'])/'RUN-IDENTITY.tsv').write_bytes((new+'\n').encode())
             with self.assertRaises(ValueError):gate.validate_fixture_runs(root,env,raw.replace(old,new),CORE_IDS+IDS,images,cargo_parent=4000,binder=bind)
 
     def test_missing_duplicate_stale_and_normal_parent_proofs_fail_closed(self):

@@ -55,6 +55,10 @@ pub fn preview_current_section_replace<'a>(workspace:&mut Workspace,control:&Wor
     limits:&SnapshotLimits,outline:&'a WorkspaceOutline,path:&str,caret:u32,
     needle:&str,replacement:&str,budget:ReplacePreviewLimits)
     ->Result<Option<SectionReplacePreview<'a>>,ReplacePreviewError> {
+    if replacement.len()>MAX_REPLACEMENT as usize*2 { return Err(ReplacePreviewError::Quota); }
+    let normalized=replacement.replace("\r\n","\n");
+    if normalized.contains('\r') || normalized.contains('\0') { return Err(ReplacePreviewError::InvalidResult); }
+    let replacement=normalized.as_str();
     if budget.max_hits==0 || budget.max_hits>100 || budget.max_replacement_bytes>MAX_REPLACEMENT
         || budget.max_total_replacement_bytes>MAX_BYTES || budget.max_result_file_bytes>MAX_BYTES
         || replacement.len()>budget.max_replacement_bytes as usize {
@@ -71,15 +75,16 @@ pub fn preview_current_section_replace<'a>(workspace:&mut Workspace,control:&Wor
     let mut previous_end=found.body.range.start;
     let body_end=found.body.range.start.checked_add(found.body.range.length).ok_or(ReplacePreviewError::Quota)?;
     let mut removed_bytes=0usize;let mut removed_units=0u32;
-    for hit in &found.hits {
+    let anchors:Vec<_>=found.hits.iter().map(|hit|&hit.anchor).collect();
+    let verified=api::revalidate_analysis_anchors(workspace,control,limits,captured,&anchors)
+        .map_err(ReplacePreviewError::Anchor)?;
+    for (hit,verified) in found.hits.iter().zip(&verified) {
         let a=&hit.anchor;
         let end=a.range.start.checked_add(a.range.length).ok_or(ReplacePreviewError::InvalidResult)?;
         if a.document_id!=found.body.document_id || a.range.length==0 || a.range.start<found.body.range.start || end>body_end {
             return Err(ReplacePreviewError::InvalidResult);
         }
         if a.range.start<previous_end {return Err(ReplacePreviewError::Overlap);}
-        let verified=api::revalidate_analysis_anchor(workspace,control,limits,captured,a)
-            .map_err(ReplacePreviewError::Anchor)?;
         if verified.selected_text()!=needle || a.range.length!=needle.encode_utf16().count() as u32 {
             return Err(ReplacePreviewError::InvalidResult);
         }
@@ -97,6 +102,25 @@ pub fn preview_current_section_replace<'a>(workspace:&mut Workspace,control:&Wor
     if added>budget.max_total_replacement_bytes as usize || result_bytes>budget.max_result_file_bytes as usize || result_bytes>limits.max_file_bytes {
         return Err(ReplacePreviewError::Quota);
     }
+    if let Some(encoding)=captured.encoding(path) {
+        let removed=needle.bytes().filter(|b|*b==b'\n').count().checked_mul(edits.len()).ok_or(ReplacePreviewError::Quota)?;
+        let added=replacement.bytes().filter(|b|*b==b'\n').count().checked_mul(edits.len()).ok_or(ReplacePreviewError::Quota)?;
+        let newlines=text.bytes().filter(|b|*b==b'\n').count().checked_sub(removed)
+            .and_then(|n|n.checked_add(added)).ok_or(ReplacePreviewError::InvalidResult)?;
+        let physical=result_bytes.checked_add(if encoding.crlf {newlines}else{0})
+            .and_then(|n|n.checked_add(if encoding.bom {3}else{0})).ok_or(ReplacePreviewError::Quota)?;
+        if physical>crate::MAX_FILE_BYTES { return Err(ReplacePreviewError::Quota); }
+    }
+    if file.revision.is_some() && !edits.is_empty() && needle!=replacement {
+        // Apply's quota covers retained documents, excluding closed analysis files.
+        let retained=workspace.transaction_snapshot_with_limits(limits).map_err(|error|
+            if error.code=="snapshot_quota" {ReplacePreviewError::Quota}else{ReplacePreviewError::InvalidResult})?;
+        let target=retained.files.iter().find(|f|f.path==path).ok_or(ReplacePreviewError::InvalidResult)?;
+        if target.revision!=file.revision || target.utf8!=file.utf8 { return Err(ReplacePreviewError::InvalidResult); }
+        let total=retained.files.iter().try_fold(0usize,|sum,f|sum.checked_add(f.utf8.len())).ok_or(ReplacePreviewError::Quota)?;
+        let projected=total.checked_sub(target.utf8.len()).and_then(|n|n.checked_add(result_bytes)).ok_or(ReplacePreviewError::Quota)?;
+        if projected>limits.max_total_bytes { return Err(ReplacePreviewError::Quota); }
+    }
     let kind=if needle.is_empty(){ReplacePreviewKind::EmptyNeedle}else if edits.is_empty(){ReplacePreviewKind::NoHits}else{ReplacePreviewKind::Matches};
     let plan=SectionReplacePreview{captured,description:ReplacePreviewDescription{
         snapshot_id:captured.snapshot().id.clone(),epoch:captured.snapshot().epoch,
@@ -109,12 +133,12 @@ pub fn preview_current_section_replace<'a>(workspace:&mut Workspace,control:&Wor
 pub fn revalidate_section_replace_preview(workspace:&mut Workspace,control:&WorkspaceControl<'_>,
     limits:&SnapshotLimits,plan:&SectionReplacePreview<'_>,description:&ReplacePreviewDescription)
     ->Result<(),ReplacePreviewError> {
-    api::revalidate_analysis_anchor(workspace,control,limits,plan.captured,&plan.description.window)
+    let anchors:Vec<_>=std::iter::once(&plan.description.window)
+        .chain(plan.description.edits.iter().map(|edit|&edit.anchor)).collect();
+    let verified=api::revalidate_analysis_anchors(workspace,control,limits,plan.captured,&anchors)
         .map_err(ReplacePreviewError::Anchor)?;
     if description!=&plan.description {return Err(ReplacePreviewError::InvalidDescription);}
-    for edit in &plan.description.edits {
-        let checked=api::revalidate_analysis_anchor(workspace,control,limits,plan.captured,&edit.anchor)
-            .map_err(ReplacePreviewError::Anchor)?;
+    for (edit,checked) in plan.description.edits.iter().zip(verified.iter().skip(1)) {
         if checked.selected_text()!=edit.expected_old_text || checked.selected_text()!=plan.description.needle {
             return Err(ReplacePreviewError::InvalidResult);
         }

@@ -129,7 +129,7 @@ def validate_workspace_log(text):
         if re.match(r"^\s*(Running |Doc-tests )", line):
             role = ("core-unit" if re.match(r"^\s*Running unittests src/lib\.rs \([^\r\n]*[/\\]latexide_core-[0-9a-z]+\)", line)
                     else "security-policy" if re.match(r"^\s*Running tests/security_policy_contract\.rs \(", line) else None)
-        match = re.match(r"^test (\S+) \.\.\. (ok|FAILED|ignored)(?:,.*)?$", line)
+        match = re.match(r"^test (\S+)(?: - should panic)? \.\.\. (ok|FAILED|ignored)(?:,.*)?$", line)
         if role is not None and match: outcomes[role].append(match.groups())
     for role, rows in outcomes.items():
         required = CORE_REQUIRED if role == "core-unit" else REQUIRED
@@ -192,6 +192,7 @@ def validate_fixture_runs(root, env, raw, ids, images, *, cargo_parent=None,
                 and before["mode"] == 0o600 and binder(identity) == before, "P18 identity file changed")
         observations[key] = {"image_role": role, "phase": phase, "method_id": required[key],
                              "run": str(run.resolve()), "identity": row, "identity_file": before,
+                             "identity_raw": contents.decode('utf-8'),
                              "image": roles[role]["binary"]}
         expected_paths.append((phase_text, str(run.resolve())))
     require(set(observations) == set(required) and sorted(paths) == sorted(expected_paths),
@@ -269,7 +270,7 @@ def main():
             record = {"image_role": image_role, "phase": phase, "role": role,
                       "method_id": observed["method_id"], "image": observed["image"],
                       "identity": observed["identity"], "identity_file": observed["identity_file"],
-                      "identity_raw": (run / "RUN-IDENTITY.tsv").read_text(),
+                      "identity_raw": observed["identity_raw"],
                       "pdf_sha256": before, "render_sha256": sha(png), "pages": data["pages"]}
             copy = directory / f"{image_role}-phase{phase}-{role}.pdf"
             with copy.open("xb") as output:output.write(pdf.read_bytes())

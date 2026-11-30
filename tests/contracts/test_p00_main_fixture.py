@@ -109,9 +109,9 @@ class MainFixtureContracts(unittest.TestCase):
         def parse_model(raw):
             self.assertEqual(raw,text)
             return {'events':[(name,'ok') for name in catalog['methods']]}
-        def qualify():
+        def qualify(returned_witness=None):
             with mock.patch.object(p00,'read',side_effect=context_model), \
-                 mock.patch.object(p00,'witness',return_value={}), \
+                 mock.patch.object(p00,'witness',return_value=ctx['witness'] if returned_witness is None else returned_witness), \
                  mock.patch.object(p00,'catalog',return_value=catalog), \
                  mock.patch.object(p00,'observe_record',side_effect=observe_model):
                 return p00.qualify(ROOT,{'inert_role':'cargo'},proof,context,parse_model)
@@ -151,6 +151,12 @@ class MainFixtureContracts(unittest.TestCase):
         self.assertTrue(swapped);self.assertEqual(actual_reads,[changed])
         self.assertEqual((proof.stat().st_dev,proof.stat().st_ino),identity)
         self.assertEqual(p00.binding(proof),admitted)
+
+    def test_qualifying_a_replacement_witness_cannot_report_the_admitted_one(self):
+        proof,original,changed,qualify=self.qualification_body_fixture()
+        self.assertEqual(qualify()['p01_proof'],p00.binding(proof))
+        with self.assertRaisesRegex(ValueError,'admitted witness changed'):
+            qualify(returned_witness={'receipt':{'path':'different-valid-witness'}})
 
 class CINormalWitnessModels(unittest.TestCase):
     """Inert CI protocol models; no Cargo, rustc, archive or Runtime is executed."""
@@ -193,33 +199,38 @@ class CINormalWitnessModels(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'caller HEAD'):p00._ci_git_source(self.root,verify,'c'*40)
 
     def model_compile(self):
-        target=self.root/'target';target.mkdir();records=[];artifacts=[]
+        target=self.root/'target';target.mkdir();records=[];artifacts=[];pinned=[]
         for crate,relative,suffix in [('latexide_core','crates/latexide-core/src/lib.rs','.rlib'),
                                       ('latexide_ffi','crates/latexide-ffi/src/lib.rs','.a')]:
-            source={str(self.root/relative):{'inert':'frozen-source'}}
+            pin={'path':relative,'sha256':'1'*64,'bytes':17};pinned.append(pin)
+            source={str(self.root/relative):{'sha256':pin['sha256'],'bytes':pin['bytes']}}
             records.append({'argv':['inert-rustc','--crate-name',crate],'exit_code':0,
                             'wait_reaped':True,'ppid':733,'source_before':source,'source_after':dict(source)})
             artifacts.append({'target':{'name':crate,'src_path':str(self.root/relative)},
                               'profile':{'test':False},'fresh':False,'filenames':[str(target/(crate+suffix))]})
-        return target,records,artifacts
+        return target,records,artifacts,pinned
 
     def test_ci_normal_selection_requires_non_test_actual_source_and_parent(self):
         import copy
-        target,records,artifacts=self.model_compile()
-        self.assertEqual(set(p00._ci_select_normal(records,artifacts,self.root,target,733)),{'core','ffi'})
-        for kind in ['test','cfg-test','parent','source','duplicate']:
+        target,records,artifacts,pinned=self.model_compile()
+        self.assertEqual(set(p00._ci_select_normal(records,artifacts,self.root,target,733,pinned)),{'core','ffi'})
+        for kind in ['test','cfg-test','cfg-test-equals','parent','source','foreign-stable-source','duplicate']:
             bad=copy.deepcopy(records)
             if kind=='test':bad[0]['argv'].append('--test')
             elif kind=='cfg-test':bad[0]['argv'].extend(['--cfg','test'])
+            elif kind=='cfg-test-equals':bad[0]['argv'].append('--cfg=test')
             elif kind=='parent':bad[0]['ppid']=734
             elif kind=='source':bad[0]['source_after']={}
+            elif kind=='foreign-stable-source':
+                bad[0]['source_before'][str(self.root/pinned[0]['path'])]['sha256']='2'*64
+                bad[0]['source_after']=copy.deepcopy(bad[0]['source_before'])
             else:bad.append(copy.deepcopy(bad[0]))
             with self.subTest(kind=kind),self.assertRaises(ValueError):
-                p00._ci_select_normal(bad,artifacts,self.root,target,733)
+                p00._ci_select_normal(bad,artifacts,self.root,target,733,pinned)
 
     def test_ci_artifact_selection_rejects_stale_foreign_and_wrong_role(self):
         import copy
-        target,records,artifacts=self.model_compile()
+        target,records,artifacts,pinned=self.model_compile()
         for kind in ['test','fresh','source','outside','missing']:
             bad=copy.deepcopy(artifacts)
             if kind=='test':bad[0]['profile']['test']=True
@@ -228,7 +239,93 @@ class CINormalWitnessModels(unittest.TestCase):
             elif kind=='outside':bad[0]['filenames']=[str(self.root/'foreign.rlib')]
             else:bad[0]['filenames']=[]
             with self.subTest(kind=kind),self.assertRaises(ValueError):
-                p00._ci_select_normal(records,bad,self.root,target,733)
+                p00._ci_select_normal(records,bad,self.root,target,733,pinned)
+
+    def test_normal_compiler_diagnostics_are_rendered_and_bounded(self):
+        raw=b'not JSON\n'+json.dumps({'reason':'compiler-message','message':{'rendered':'error: missing symbol\n'}}).encode()
+        self.assertEqual(p00._ci_compiler_diagnostics(raw),b'error: missing symbol\n')
+        self.assertEqual(p00._ci_compiler_diagnostics(raw,5),b'error')
+
+class WitnessReceiptModels(unittest.TestCase):
+    """Synthetic archives and records exercise readers; no compiler/runtime runs."""
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory(prefix='p00-receipt-model-');self.addCleanup(self.temp.cleanup)
+        self.root=Path(self.temp.name).resolve()
+
+    def model(self):
+        source=self.root/'source.rs';source.write_bytes(b'INERT SOURCE, NOT COMPILED')
+        files=[{'path':'source.rs','sha256':p00.binding(source)['sha256'],'bytes':source.stat().st_size}]
+        digest=p00.hashlib.sha256(p00.canonical(files)).hexdigest()
+        paths={}
+        for name in ['Core.rlib','FFI.a','cargo','extern.rmeta']:
+            path=self.root/name;path.write_bytes(b'!<arch>\nINERT' if name.endswith(('.rlib','.a')) else b'INERT DATA')
+            path.chmod(0o600);paths[name]=path
+        records={}
+        for role,crate in [('core','latexide_core'),('ffi','latexide_ffi')]:
+            path=self.root/(role+'.json');value={'exit_code':0,'wait_reaped':True,'argv':['inert-rustc','--crate-name',crate]}
+            if role=='ffi':value['argv'].append('latexide_core='+str(paths['extern.rmeta']))
+            p00.write(path,value);records[role]=p00.binding(path)
+        data={'schema':'p00-normal-ffi-witness-v1','source_root':str(self.root),'source_sha256':digest,
+              'source_files':files,'source_modes':{'source.rs':p00.binding(source)['mode']},
+              'normal_Core':p00.binding(paths['Core.rlib']),'normal_FFI':p00.binding(paths['FFI.a']),
+              'cargo_tool':p00.binding(paths['cargo']),'compiler_records':records,
+              'Core_extern_compiled_path':str(paths['extern.rmeta']),'Core_extern_binding':p00._ci_output_binding(paths['extern.rmeta']),
+              'caller_Git_HEAD':'a'*40,'normal_cfg_test':False,'fresh_target':True,'cargo_exit':0}
+        receipt=self.root/'receipt.json';p00.write(receipt,data)
+        return receipt,digest,data,paths
+
+    def test_metadata_quota_is_applied_to_the_read_request(self):
+        source=mock.mock_open(read_data=b'x'*(1024*1024+1))
+        with mock.patch.object(p00,'private'),mock.patch.object(Path,'open',source):
+            with self.assertRaisesRegex(ValueError,'metadata quota'):p00.read(self.root/'large.json')
+        source().read.assert_called_once_with(1024*1024+1)
+
+    def test_witness_rejects_both_explicit_test_cfg_forms(self):
+        receipt,digest,data,paths=self.model()
+        with mock.patch.object(p00,'private'):  # Inert portable owner/backend boundary.
+            p00.witness(self.root,receipt,digest)
+            record=Path(data['compiler_records']['core']['path']);original=json.loads(record.read_text())
+            for flags in [['--test'],['--cfg=test'],['--cfg','test']]:
+                value={**original,'argv':original['argv']+flags};record.write_text(json.dumps(value))
+                data['compiler_records']['core']=p00.binding(record);receipt.write_text(json.dumps(data))
+                with self.subTest(flags=flags),self.assertRaisesRegex(ValueError,'non-normal compiler'):
+                    p00.witness(self.root,receipt,digest)
+
+    def test_hosted_witness_rechecks_the_original_extern_file(self):
+        receipt,digest,data,paths=self.model()
+        with mock.patch.object(p00,'private'):
+            p00.witness(self.root,receipt,digest)
+            paths['extern.rmeta'].write_bytes(b'REPLACED INERT EXTERN')
+            with self.assertRaisesRegex(ValueError,'retained Core extern changed'):
+                p00.witness(self.root,receipt,digest)
+
+class VerifierBoundaryModels(unittest.TestCase):
+    def verifier(self):
+        spec=importlib.util.spec_from_file_location('p00_boundary_verify',ROOT/'integration/registry/verify.py')
+        value=importlib.util.module_from_spec(spec);spec.loader.exec_module(value);return value
+
+    def test_launch_admission_errors_remain_unrun_without_spawning(self):
+        v=self.verifier()
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            for index,error in enumerate([OSError('missing selected image'),ValueError('stale admitted witness')]):
+                with mock.patch.object(v.p00_main,'prepare_launch',side_effect=error),mock.patch.object(v.subprocess,'Popen') as launch:
+                    row=v.execute_step('broken',['inert-cargo'],root,root/f'{index}.log',3,{})
+                launch.assert_not_called();self.assertEqual(row['status'],'unrun')
+                self.assertIsNone(row['child_pid']);self.assertEqual(row['reason'],str(error))
+
+    def test_final_p00_nested_recheck_catches_late_change_and_io_error(self):
+        v=self.verifier();step={'p00_main_cohort':True,'p01_cohort':{'proof':'inert-proof'}}
+        for error in [ValueError('late witness changed'),OSError('late context missing')]:
+            report={'status':'passed','source_sha256':'a'*64,'checks':[{'status':'passed'}]}
+            with mock.patch.object(v,'source_identity',return_value={'sha256':'a'*64,'files':[]}), \
+                 mock.patch.object(v.evidence,'revalidate_report',return_value={'status':'current'}), \
+                 mock.patch.object(v.readiness,'capability_inventory',return_value={}), \
+                 mock.patch.object(v.readiness,'p00_readiness',return_value={}), \
+                 mock.patch.object(v.p00_main,'validate',side_effect=[{},error]) as validate:
+                result=v.finalize_report(ROOT,report,[step])
+            self.assertEqual(validate.call_count,2);self.assertEqual(result['status'],'failed')
+            self.assertEqual(result['evidence_validation']['status'],'stale_artifact')
 
 
 if __name__=='__main__':unittest.main()

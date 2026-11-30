@@ -1,7 +1,8 @@
 """Caller-bound P00 main-admission fixtures for maintained macOS verification.
 
-This adapter never builds a library, discovers a tool, authenticates a Session or
-changes a test selection. The caller supplies a retained normal-FFI witness.
+Ordinary admission consumes the caller's retained normal-FFI witness and never
+authenticates a Session or changes selection. The explicit hosted CI producer
+below builds the witness under the caller's Git HEAD and pinned toolchain.
 """
 from __future__ import annotations
 from collections import Counter
@@ -95,7 +96,8 @@ def private(path, directory=False):
 
 def read(path):
     private(path)
-    raw=Path(path).read_bytes()
+    with Path(path).open('rb') as source:
+        raw=source.read(1024*1024+1)
     require(len(raw)<=1024*1024, 'P00 metadata quota')
     return json.loads(raw)
 
@@ -151,12 +153,15 @@ def witness(root, path, source_sha256):
     for role,crate in [('core','latexide_core'),('ffi','latexide_ffi')]:
         r=read(bound(data['compiler_records'][role])['path'])
         a=r['argv']
-        require(r['exit_code']==0 and r['wait_reaped'] is True and '--test' not in a
+        require(r['exit_code']==0 and r['wait_reaped'] is True and _normal_compiler_args(a)
                 and '--crate-name' in a and a[a.index('--crate-name')+1]==crate,
                 'P00 non-normal compiler witness')
     ffi=read(data['compiler_records']['ffi']['path'])
     require('latexide_core='+data['Core_extern_compiled_path'] in ffi['argv'],
             'P00 normal Core extern linkage mismatch')
+    if 'caller_Git_HEAD' in data:
+        require(_ci_output_binding(data['Core_extern_compiled_path'])==data['Core_extern_binding'],
+                'P00 retained Core extern changed')
     return {'receipt':row, 'source_sha256':source_sha256,
             'normal_Core':data['normal_Core'], 'normal_FFI':data['normal_FFI'],
             'cargo_tool':data['cargo_tool']}
@@ -190,7 +195,9 @@ def prepare_launch(name, argv, root, log, env):
                 'P00 image outside current target');mode='image'
     if mode is None:
         return None
-    witness(root,ctx['witness']['receipt']['path'],ctx['source_sha256']);bound(ctx['helper'])
+    require(witness(root,ctx['witness']['receipt']['path'],ctx['source_sha256'])==ctx['witness'],
+            'P00 admitted witness changed')
+    bound(ctx['helper'])
     require(ctx['controller_pid']==os.getpid(),'P00 controller changed')
     directory=Path(ctx['directory'])/('process-'+secrets.token_hex(16));directory.mkdir(mode=0o700)
     fixture=directory/'fixtures';fixture.mkdir(mode=0o700);nonce=secrets.token_hex(32)
@@ -208,7 +215,9 @@ def launch_main(spec_path, argv):
     require(argv==spec['command'] and spec['controller_pid']==os.getppid(), 'P00 argv/parent changed')
     require(re.fullmatch('[0-9a-f]{64}',spec['nonce']) is not None,'P00 invalid nonce')
     require(private(spec['fixture']['path'],True)==spec['fixture'],'P00 fixture replaced')
-    bound(spec['executable']);witness(ctx['root'],ctx['witness']['receipt']['path'],spec['source_sha256'])
+    bound(spec['executable'])
+    require(witness(ctx['root'],ctx['witness']['receipt']['path'],spec['source_sha256'])==ctx['witness'],
+            'P00 admitted witness changed')
     expected=os.getpid() if spec['mode']=='cargo' else spec['controller_pid']
     require(spec['mode'] in ('cargo','image') and expected>0,'P00 invalid process role')
     env=dict(os.environ)
@@ -265,7 +274,9 @@ def observe_record(root, record, image, context):
     return {'process':obs,'image':image,'markers':markers,'raw':record['log']}
 
 def qualify(root, record, p01_proof, context, parse_outcomes):
-    ctx=read(bound(context['binding'])['path']);witness(root,ctx['witness']['receipt']['path'],ctx['source_sha256'])
+    ctx=read(bound(context['binding'])['path'])
+    require(witness(root,ctx['witness']['receipt']['path'],ctx['source_sha256'])==ctx['witness'],
+            'P00 admitted witness changed')
     proof_before=bound(binding(p01_proof))
     proof_path=Path(proof_before['path']);proof_raw=proof_path.read_bytes()
     require(len(proof_raw)<=1024*1024,'P00 P01 proof quota')
@@ -340,7 +351,12 @@ def _ci_git_source(root, verify, expected_head):
                                  'checkout_sha256':observed['sha256']})
     return actual,modes,eol
 
-def _ci_select_normal(records, artifacts, root, target, cargo_pid):
+def _normal_compiler_args(argv):
+    return type(argv) is list and all(type(x) is str for x in argv) and '--test' not in argv and not any(
+        x=='--cfg=test' or x=='--cfg' and i+1<len(argv) and argv[i+1]=='test'
+        for i,x in enumerate(argv))
+
+def _ci_select_normal(records, artifacts, root, target, cargo_pid, source_files):
     """Select actual non-test compiler invocations and fresh Cargo archives."""
     result={}
     for role,crate,relative,suffix in (
@@ -350,12 +366,13 @@ def _ci_select_normal(records, artifacts, root, target, cargo_pid):
               r['argv'][r['argv'].index('--crate-name')+1]==crate]
         require(len(rows)==1,'P00 CI unique normal compiler record')
         r=rows[0];a=r['argv']
-        test_cfg=any(x=='--cfg=test' or x=='--cfg' and i+1<len(a) and a[i+1]=='test'
-                     for i,x in enumerate(a))
+        pinned=[f for f in source_files if (root/f['path']).resolve()==(root/relative).resolve()]
+        require(len(pinned)==1,'P00 CI missing/duplicate Git-bound crate root')
+        source=r['source_before'].get(str((root/relative).resolve()),{})
         require(r['exit_code']==0 and r['wait_reaped'] is True and
-                         '--test' not in a and not test_cfg and r['ppid']==cargo_pid and
+                         _normal_compiler_args(a) and r['ppid']==cargo_pid and
                          r['source_before']==r['source_after'] and
-                         str((root/relative).resolve()) in r['source_before'],
+                         source.get('sha256')==pinned[0]['sha256'] and source.get('bytes')==pinned[0]['bytes'],
                          'P00 CI real normal compiler/source/parent')
         candidates=[a for a in artifacts if a['target']['name']==crate and
                     a['profile'].get('test') is False and a.get('fresh') is False and
@@ -366,6 +383,19 @@ def _ci_select_normal(records, artifacts, root, target, cargo_pid):
                 paths[0].resolve().is_relative_to(target), 'P00 CI normal archive path')
         result[role]={'record':r,'artifact':candidates[0],'archive':paths[0]}
     return result
+
+def _ci_compiler_diagnostics(stdout, limit=65536):
+    rendered=[];remaining=limit
+    for line in stdout.splitlines():
+        try: row=json.loads(line)
+        except (ValueError,UnicodeError):continue
+        if type(row) is not dict or row.get('reason')!='compiler-message':continue
+        message=row.get('message',{})
+        raw=message.get('rendered') if type(message) is dict else None
+        if type(raw) is not str:continue
+        body=raw.encode()[:remaining];rendered.append(body);remaining-=len(body)
+        if remaining==0:break
+    return b''.join(rendered)
 
 def _ci_record_rustc(argv):
     import subprocess,time,uuid
@@ -436,7 +466,9 @@ def _ci_prepare_normal(root, destination, github_env):
     write(destination/'Cargo-result.json',{'argv':argv,'pid':child.pid,'exit':child.returncode,
               'wait_reaped':True,'seconds':time.monotonic()-start,'caller_HEAD':expected_head})
     if child.returncode:
-        sys.stderr.buffer.write(stderr[-65536:]);raise ValueError('P00 CI normal Cargo failed')
+        sys.stderr.buffer.write(stderr[-65536:])
+        sys.stderr.buffer.write(_ci_compiler_diagnostics(stdout))
+        raise ValueError('P00 CI normal Cargo failed')
     after,after_modes,after_eol=_ci_git_source(root,verify,expected_head)
     require(before==after and modes==after_modes and eol==after_eol,'P00 CI source changed during normal build')
     artifacts=[]
@@ -445,7 +477,7 @@ def _ci_prepare_normal(root, destination, github_env):
         if value.get('reason')=='compiler-artifact':artifacts.append(value)
     terminal_files=list(records.glob('*/terminal.json'));rows=[read(p) for p in terminal_files]
     require(len(terminal_files)==len(list(records.glob('*/STARTED.json'))),'P00 CI compiler wait/reap closure')
-    selected=_ci_select_normal(rows,artifacts,root,target,child.pid);archives={};compiler={}
+    selected=_ci_select_normal(rows,artifacts,root,target,child.pid,before['files']);archives={};compiler={}
     for role,label in [('core','normal-Core.rlib'),('ffi','normal-FFI.a')]:
         value=selected[role];original=_ci_output_binding(value['archive']);path=destination/label
         shutil.copyfile(value['archive'],path);path.chmod(0o600);saved=binding(path)

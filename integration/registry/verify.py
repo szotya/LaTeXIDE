@@ -48,11 +48,12 @@ def execute_step(name, argv, cwd, log, timeout, env=None):
     log = Path(log); log.parent.mkdir(parents=True, exist_ok=True)
     selected_env = dict(os.environ) if env is None else dict(env)
     for key in p00_main.ENV: selected_env.pop(key, None)
-    p00_process = p00_main.prepare_launch(name, argv, cwd, log, selected_env)
-    launch_argv = p00_process["launcher"] if p00_process else argv
+    p00_process = None; launch_argv = argv
     started = time.monotonic(); timed_out = False; reason = None; code = None; child_pid = None
     with log.open("wb") as output:
         try:
+            p00_process = p00_main.prepare_launch(name, argv, cwd, log, selected_env)
+            launch_argv = p00_process["launcher"] if p00_process else argv
             child = subprocess.Popen(launch_argv, cwd=cwd, stdout=output, stderr=subprocess.STDOUT, env=selected_env,
                                      start_new_session=os.name != "nt")
             child_pid = child.pid
@@ -68,7 +69,7 @@ def execute_step(name, argv, cwd, log, timeout, env=None):
                     try: os.killpg(child.pid, signal.SIGKILL)
                     except ProcessLookupError: pass
                 code = child.wait(timeout=5)
-        except OSError as error:
+        except (OSError, ValueError) as error:
             reason = str(error)
     status = "timed_out" if timed_out else "unrun" if reason else "passed" if code == 0 else "failed"
     if p00_process and status == "passed":
@@ -602,7 +603,10 @@ def finalize_report(root, report, steps, artifact_roots=()):
     except (OSError, ValueError): after = None
     if report["status"] == "passed" and after == report.get("source_sha256"):
         # Inventory construction is read-only but may overlap another build.
-        validation = evidence.revalidate_report(root, report, source_identity(root, lambda: discover_sources(root)), steps, artifact_roots)
+        try:
+            validation = evidence.revalidate_report(root, report, source_identity(root, lambda: discover_sources(root)), steps, artifact_roots)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+            validation = {"schema": 1, "status": "stale_artifact", "reason": str(error)}
         report["evidence_validation"] = validation
         if validation["status"] != "current":
             report["status"] = "failed"
@@ -625,6 +629,21 @@ def finalize_report(root, report, steps, artifact_roots=()):
         for row in progress.get("requirements", {}).values():
             for criterion in row["criteria"]:
                 if criterion["status"] == "passed": criterion["status"] = "stale_source"
+    if report["status"] == "passed":
+        # Rebind nested P00 launch/spec/context/witness inputs after the last
+        # source check, not only before potentially long readiness inventories.
+        try:
+            for step, record in zip(steps, report["checks"]):
+                if step.get("p00_main_cohort") and record.get("status") == "passed":
+                    p00_main.validate(root, record, Path(root) / step["p01_cohort"]["proof"], p01_ci.libtest_observation)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+            report["status"] = "failed"
+            report["evidence_validation"] = {"schema": 1, "status": "stale_artifact", "reason": str(error)}
+            progress = report.get("p00_readiness", {})
+            progress["evidence_status"] = "stale_artifact"; progress["independent_status"] = "partial"
+            for row in progress.get("requirements", {}).values():
+                for criterion in row["criteria"]:
+                    if criterion["status"] == "passed": criterion["status"] = "stale_artifact"
     if report["status"] != "passed":
         for requirement in report.get("requirements", {}).values():
             if requirement["current_verification"]["checks"]:

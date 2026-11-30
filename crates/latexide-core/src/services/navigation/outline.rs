@@ -47,11 +47,15 @@ pub struct OutlineScope { pub path: String, pub coverage: Coverage, pub consulte
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorkspaceOutline {
     captured: CapturedWorkspaceSnapshot, items: Vec<OutlineItem>, scopes: Vec<OutlineScope>,
+    frontiers: std::collections::BTreeMap<String, crate::services::language::ScanFrontier>,
 }
 impl WorkspaceOutline {
     pub fn captured(&self) -> &CapturedWorkspaceSnapshot { &self.captured }
     pub fn items(&self) -> &[OutlineItem] { &self.items }
     pub fn scopes(&self) -> &[OutlineScope] { &self.scopes }
+    pub(crate) fn scan_frontier(&self, path: &str) -> Option<(u32,bool)> {
+        self.frontiers.get(path).map(|f|(f.end_utf16,f.complete))
+    }
 }
 
 /// Borrowed current heading and root-first ancestors, excluding the current
@@ -88,6 +92,33 @@ fn kind(command: &str) -> Option<OutlineKind> {
     match command { "\\section"=>Some(OutlineKind::Section), "\\subsection"=>Some(OutlineKind::Subsection),
         "\\subsubsection"=>Some(OutlineKind::Subsubsection), "\\label"=>Some(OutlineKind::Label), _=>None }
 }
+fn title_gap(gap: &str, kind: OutlineKind) -> bool {
+    let mut gap = gap.trim();
+    if kind == OutlineKind::Label { return gap.is_empty(); }
+    if let Some(rest) = gap.strip_prefix('*') { gap = rest.trim_start(); }
+    if gap.is_empty() { return true; }
+    // A short title is data, not a new lexer: accept one complete balanced
+    // optional argument before the already-scanned mandatory title group.
+    if !gap.starts_with('[') { return false; }
+    let mut depth = 0usize; let mut braces = 0usize; let mut escaped = false;
+    for (byte,ch) in gap.char_indices() {
+        if escaped { escaped = false; continue; }
+        if ch == '\\' { escaped = true; continue; }
+        if ch == '%' { return false; }
+        match ch {
+            '{' => braces += 1,
+            '}' if braces > 0 => braces -= 1,
+            '[' if braces == 0 => depth += 1,
+            ']' if braces == 0 => {
+                if depth == 0 { return false; }
+                depth -= 1;
+                if depth == 0 { return braces == 0 && gap[byte+1..].trim().is_empty(); }
+            }
+            _ => {}
+        }
+    }
+    false
+}
 fn project(file: &SnapshotFile, snapshot: &WorkspaceSnapshot, data: &AnalysisResult,
            budget: &OutlineBudget, output: &mut Vec<OutlineItem>) -> Result<(), OutlineError> {
     if data.snapshot_id != snapshot.id { return Err(OutlineError::InvalidProjection); }
@@ -107,14 +138,14 @@ fn project(file: &SnapshotFile, snapshot: &WorkspaceSnapshot, data: &AnalysisRes
         let mut title = OutlineTitle::Unsupported(UnsupportedTitle::MissingOrUnsupportedArgument);
         // P05 already identified the command and the complete opaque brace
         // scope. Only project their source span; do not tokenize TeX again.
-        if let Some(group) = scopes.get(position+1).filter(|d|d.code=="group_scope") {
+        for group in scopes.iter().skip(position+1).take_while(|d|d.code=="group_scope") {
             let raw = selected(file, &group.anchor, snapshot)?;
             let text = file.text().map_err(|_| OutlineError::InvalidProjection)?;
             let from = super::byte_at(text, diagnostic.anchor.range.start+diagnostic.anchor.range.length).ok_or(OutlineError::InvalidProjection)?;
             let to = super::byte_at(text, group.anchor.range.start).ok_or(OutlineError::InvalidProjection)?;
             if from > to { return Err(OutlineError::InvalidProjection); }
             let gap = text[from..to].trim();
-            if (gap.is_empty() || (gap=="*" && kind!=OutlineKind::Label)) && raw.starts_with('{') && raw.ends_with('}') {
+            if title_gap(gap,kind) && raw.starts_with('{') && raw.ends_with('}') {
                 let content = &raw[1..raw.len()-1];
                 if content.len() > budget.max_title_bytes { return Err(OutlineError::Quota); }
                 let length = group.anchor.range.length.checked_sub(2).ok_or(OutlineError::InvalidProjection)?;
@@ -126,6 +157,7 @@ fn project(file: &SnapshotFile, snapshot: &WorkspaceSnapshot, data: &AnalysisRes
                 title = if content.chars().any(|c| "\\%{}$#^~&".contains(c)) {
                     OutlineTitle::Unsupported(UnsupportedTitle::Dynamic)
                 } else { OutlineTitle::Static(content.to_owned()) };
+                break;
             }
         }
         // Consult the actual P05 declaration/scope data. A syntactic command
@@ -157,20 +189,23 @@ pub(super) fn capture(workspace: &mut Workspace, control: &WorkspaceControl<'_>,
     let captured = super::capture_analysis(workspace, control, &limits).map_err(OutlineError::Adapter)?;
     let mut roots: Vec<_> = captured.snapshot().files.iter().filter(|f|eligible(&f.path)).collect();
     roots.sort_by(|a,b|a.path.cmp(&b.path));
-    let mut items = Vec::new(); let mut scopes = Vec::new();
+    let mut items = Vec::new(); let mut scopes = Vec::new(); let mut frontiers = std::collections::BTreeMap::new();
     {
         let owner = BorrowedOwner(RefCell::new(&mut *workspace));
         let language_budget = AnalysisBudget { max_files:limits.max_files as u32, max_bytes:limits.max_total_bytes as u64, deadline_ms:budget.deadline_ms };
         let host = WorkspaceAnalysisHost::capture(&owner, &language_budget, |_|(control.observe)()).map_err(OutlineError::Language)?;
         if host.captured_snapshot() != captured.snapshot() { return Err(OutlineError::Adapter(AdapterError::StaleSnapshot)); }
         for file in roots {
-            let data = host.analyze(file.path.clone(), language_budget.clone()).map_err(OutlineError::Language)?;
+            let detailed = host.analyze_detailed(file.path.clone(), language_budget.clone()).map_err(OutlineError::Language)?;
+            let frontier = *detailed.frontiers.get(&file.path).ok_or(OutlineError::InvalidProjection)?;
+            frontiers.insert(file.path.clone(),frontier);
+            let data = detailed.result;
             project(file, captured.snapshot(), &data, &budget, &mut items)?;
             scopes.push(OutlineScope { path:file.path.clone(), coverage:data.coverage, consulted_symbols:data.symbols.len() });
         }
     }
     super::current_analysis(workspace, control, &limits, &captured).map_err(OutlineError::Adapter)?;
-    Ok(WorkspaceOutline { captured, items, scopes })
+    Ok(WorkspaceOutline { captured, items, scopes, frontiers })
 }
 pub(super) fn revalidate(workspace: &mut Workspace, control: &WorkspaceControl<'_>, limits: &SnapshotLimits,
                           outline: &WorkspaceOutline, index: usize) -> Result<VerifiedAnchor, OutlineError> {
@@ -200,6 +235,7 @@ pub(super) fn current_section<'a>(workspace: &mut Workspace, control: &Workspace
     };
     let validate = |item: &OutlineItem| -> Result<(),OutlineError> {
         if item.path!=path || item.scope!=path || item.kind.level().is_none()
+            || item.title == OutlineTitle::Unsupported(UnsupportedTitle::RedefinedCommand)
             || item.provenance.snapshot_id!=snapshot.id || item.provenance.epoch!=snapshot.epoch {
             return Err(OutlineError::InvalidProjection);
         }

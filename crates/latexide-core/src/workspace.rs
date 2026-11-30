@@ -151,6 +151,8 @@ impl Workspace {
                 }
             }
             workspace.restore_state(state);
+            let recovered:Vec<_>=workspace.documents.keys().cloned().collect();
+            for id in recovered { workspace.qualify_open_baseline(&id); }
             workspace.completion_index.force_refresh();
             if pending.is_some() {
                 workspace.persist_recovery(None)?;
@@ -352,9 +354,12 @@ impl Workspace {
     }
 
     pub fn open_document(&mut self, relative: &str) -> Result<DocumentSnapshot> {
-        self.durable_change(|w| w.open_document_memory(relative))
+        let result=self.durable_change(|w| w.open_document_memory(relative));
+        let (document,adopted)=result?;
+        if adopted { self.qualify_open_baseline(&document.id); }
+        Ok(document)
     }
-    fn open_document_memory(&mut self, relative: &str) -> Result<DocumentSnapshot> {
+    fn open_document_memory(&mut self, relative: &str) -> Result<(DocumentSnapshot,bool)> {
         let path = self.resolve(relative)?;
         let id = path
             .strip_prefix(&self.root)
@@ -364,6 +369,7 @@ impl Workspace {
             .replace('\\', "/");
         validate_document_name(&id)?;
         if let Some(document) = self.documents.get_mut(&id) {
+            let mut adopted=false;
             // Explicit reopen may adopt a replaced file's identity, but only
             // when its exact physical bytes still equal the saved baseline.
             // Dirty text, revision, origin and undo/redo are never reset.
@@ -376,11 +382,12 @@ impl Workspace {
                         {
                             recovery.verify_project_scope(&self.root)?;
                             document.disk_identity = identity;
+                            adopted=true;
                         }
                     }
                 }
             }
-            return Ok(document.snapshot());
+            return Ok((document.snapshot(),adopted));
         }
         if self.documents.len() >= MAX_OPEN_DOCUMENTS {
             return Err(CoreError::new(
@@ -398,7 +405,7 @@ impl Workspace {
         let document = Document::load(id.clone(), path, bytes)?;
         let snapshot = document.snapshot();
         self.documents.insert(id, document);
-        Ok(snapshot)
+        Ok((snapshot,true))
     }
 
     pub fn snapshot(&self, id: &str) -> Result<DocumentSnapshot> {
