@@ -92,32 +92,41 @@ fn kind(command: &str) -> Option<OutlineKind> {
     match command { "\\section"=>Some(OutlineKind::Section), "\\subsection"=>Some(OutlineKind::Subsection),
         "\\subsubsection"=>Some(OutlineKind::Subsubsection), "\\label"=>Some(OutlineKind::Label), _=>None }
 }
-fn title_gap(gap: &str, kind: OutlineKind) -> bool {
-    let mut gap = gap.trim();
-    if kind == OutlineKind::Label { return gap.is_empty(); }
-    if let Some(rest) = gap.strip_prefix('*') { gap = rest.trim_start(); }
-    if gap.is_empty() { return true; }
-    // A short title is data, not a new lexer: accept one complete balanced
-    // optional argument before the already-scanned mandatory title group.
-    if !gap.starts_with('[') { return false; }
+fn short_title_end(gap: &str) -> Option<usize> {
+    if !gap.starts_with('[') { return None; }
     let mut depth = 0usize; let mut braces = 0usize; let mut escaped = false;
     for (byte,ch) in gap.char_indices() {
         if escaped { escaped = false; continue; }
         if ch == '\\' { escaped = true; continue; }
-        if ch == '%' { return false; }
+        if ch == '%' { return None; }
         match ch {
             '{' => braces += 1,
             '}' if braces > 0 => braces -= 1,
+            '}' => return None,
             '[' if braces == 0 => depth += 1,
             ']' if braces == 0 => {
-                if depth == 0 { return false; }
+                if depth == 0 { return None; }
                 depth -= 1;
-                if depth == 0 { return braces == 0 && gap[byte+1..].trim().is_empty(); }
+                if depth == 0 { return Some(byte+1); }
             }
             _ => {}
         }
     }
-    false
+    None
+}
+fn title_gap(gap: &str, kind: OutlineKind) -> bool {
+    let mut gap = gap.trim();
+    if kind == OutlineKind::Label { return gap.is_empty(); }
+    if let Some(rest) = gap.strip_prefix('*') { gap = rest.trim_start(); }
+    gap.is_empty() || short_title_end(gap).is_some_and(|end|gap[end..].trim().is_empty())
+}
+fn short_title_span(text: &str, from: usize, kind: OutlineKind) -> Option<(u32,u32)> {
+    if kind == OutlineKind::Label { return None; }
+    let tail=text.get(from..)?;let mut gap=tail.trim_start();
+    if let Some(rest)=gap.strip_prefix('*') {gap=rest.trim_start();}
+    let start=from+tail.len()-gap.len();let end=start+short_title_end(gap)?;
+    Some((u32::try_from(text[..start].encode_utf16().count()).ok()?,
+          u32::try_from(text[..end].encode_utf16().count()).ok()?))
 }
 fn project(file: &SnapshotFile, snapshot: &WorkspaceSnapshot, data: &AnalysisResult,
            budget: &OutlineBudget, output: &mut Vec<OutlineItem>) -> Result<(), OutlineError> {
@@ -136,12 +145,23 @@ fn project(file: &SnapshotFile, snapshot: &WorkspaceSnapshot, data: &AnalysisRes
         let Some(kind) = kind(command) else { continue; };
         let mut anchor = diagnostic.anchor.clone();
         let mut title = OutlineTitle::Unsupported(UnsupportedTitle::MissingOrUnsupportedArgument);
+        let text = file.text().map_err(|_| OutlineError::InvalidProjection)?;
+        let command_end=diagnostic.anchor.range.start.checked_add(diagnostic.anchor.range.length)
+            .ok_or(OutlineError::InvalidProjection)?;
+        let from=super::byte_at(text,command_end).ok_or(OutlineError::InvalidProjection)?;
+        let optional=short_title_span(text,from,kind);
         // P05 already identified the command and the complete opaque brace
         // scope. Only project their source span; do not tokenize TeX again.
-        for group in scopes.iter().skip(position+1).take_while(|d|d.code=="group_scope") {
+        for group in scopes.iter().skip(position+1) {
+            let end=group.anchor.range.start.checked_add(group.anchor.range.length)
+                .ok_or(OutlineError::InvalidProjection)?;
+            if optional.is_some_and(|(start,stop)|group.anchor.range.start>=start && end<=stop) {
+                continue;
+            }
+            // Skip only diagnostics contained in a verified complete optional
+            // argument. The first outside diagnostic must be the title group.
+            if group.code!="group_scope" {break;}
             let raw = selected(file, &group.anchor, snapshot)?;
-            let text = file.text().map_err(|_| OutlineError::InvalidProjection)?;
-            let from = super::byte_at(text, diagnostic.anchor.range.start+diagnostic.anchor.range.length).ok_or(OutlineError::InvalidProjection)?;
             let to = super::byte_at(text, group.anchor.range.start).ok_or(OutlineError::InvalidProjection)?;
             if from > to { return Err(OutlineError::InvalidProjection); }
             let gap = text[from..to].trim();
@@ -159,6 +179,7 @@ fn project(file: &SnapshotFile, snapshot: &WorkspaceSnapshot, data: &AnalysisRes
                 } else { OutlineTitle::Static(content.to_owned()) };
                 break;
             }
+            break;
         }
         // Consult the actual P05 declaration/scope data. A syntactic command
         // redefined earlier in this source is not claimed to have TeX semantics.
@@ -258,4 +279,47 @@ pub(super) fn current_section<'a>(workspace: &mut Workspace, control: &Workspace
     ancestors.reverse();
     super::guard(control, Some(&snapshot.id), true).map_err(OutlineError::Adapter)?;
     Ok(Some(CurrentSection{index,current,ancestors}))
+}
+
+#[cfg(test)]
+mod optional_title_review_tests {
+    use super::*;
+    use crate::services::language::{AnalysisHost,LanguageService,logical_sha256};
+    use latexide_contracts::{CallContext,language::LanguagePort};
+    struct Host<'a>(&'a WorkspaceSnapshot);
+    impl AnalysisHost for Host<'_> {
+        fn context(&self,_:crate::services::language::Checkpoint)->CallContext {
+            CallContext {active_snapshot:Some(self.0.id.clone()),..CallContext::default()}
+        }
+        fn is_current(&self,expected:&WorkspaceSnapshot)->bool {expected==self.0}
+    }
+    #[test]
+    fn optional_title_commands_do_not_hide_the_mandatory_title_or_cross_its_boundary() {
+        for (text,expected) in [
+            (r"\section[\emph{Short}]{Long}",Some("Long")),
+            (r"\section[Plain {nested}]{Long}",Some("Long")),
+            (r"\section* [\emph{Short}]{Long}",Some("Long")),
+            (r"\section{Plain}",Some("Plain")),
+            (r"\label{label}",Some("label")),
+            (r"\section[\emph{Short}{Long}",None),
+            (r"\section[Short]\unexpected{Wrong}",None),
+            (r"\section[Short]text{Wrong}",None),
+            (r"\section[bad}]{Wrong}",None),
+        ] {
+            let snapshot=WorkspaceSnapshot {id:"optional-title-owned-model".into(),epoch:1,files:vec![SnapshotFile {
+                path:"main.tex".into(),revision:Some(1),utf8:text.as_bytes().to_vec(),dirty:false,
+                content_sha256:logical_sha256(text.as_bytes()),
+            }]};
+            let host=Host(&snapshot);let result=LanguageService::new(&host).analyze(&snapshot,"main.tex".into(),
+                AnalysisBudget {max_files:1,max_bytes:4096,deadline_ms:1000}).unwrap();
+            let mut items=Vec::new();project(&snapshot.files[0],&snapshot,&result,&OutlineBudget::default(),&mut items).unwrap();
+            assert_eq!(items.len(),1,"{text}");
+            if let Some(expected)=expected {
+                assert_eq!(items[0].title,OutlineTitle::Static(expected.into()),"{text}");
+                assert_eq!(selected(&snapshot.files[0],&items[0].anchor,&snapshot).unwrap(),expected);
+            } else {
+                assert!(matches!(&items[0].title,OutlineTitle::Unsupported(UnsupportedTitle::MissingOrUnsupportedArgument)),"{text}");
+            }
+        }
+    }
 }
