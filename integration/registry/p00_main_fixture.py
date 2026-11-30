@@ -31,6 +31,13 @@ METHODS = tuple(PREFIX+n for n in (
     'main_admission_stale_foreign_aba_preservation',
     'main_admission_bom_crlf_unicode_save_history'))
 FIXTURES = ('ma01', 'ma02', 'ma03', 'ma04-definite', 'ma04-uncertain', 'ma05', 'ma06')
+REVIEW_SOURCE = 'crates/latexide-core/tests/publication_review_contract.rs'
+REVIEW_METHODS = tuple('workspace::analysis::publication_review_tests::'+name for name in (
+    'publication_unrelated_dirty_buffer_does_not_consume_analysis_overlay_budget',
+    'publication_recovery_and_explicit_reopen_qualify_saved_baseline_without_save_ack',
+    'publication_section_windows_require_a_verified_frontier_and_mandatory_title',
+    'publication_preview_normalizes_crlf_and_rejects_invalid_text_and_retained_total',
+    'publication_preview_accounts_for_encoded_bom_crlf_result_size'))
 
 def require(ok, message):
     if not ok:
@@ -273,6 +280,61 @@ def observe_record(root, record, image, context):
     markers=marker_observation(raw,spec,launch,catalog(root))
     return {'process':obs,'image':image,'markers':markers,'raw':record['log']}
 
+def review_presence_observation(root, record, proof, parse_outcomes):
+    """Required Mac Main6 review coverage, in addition to P01's generic runner."""
+    images=proof['images']
+    matches=[(i,image) for i,image in enumerate(images) if image['target']=='publication_review_contract']
+    require(len(matches)==1,'P00 missing/duplicate publication review image')
+    index,image=matches[0]
+    require(image['fresh'] is False and Path(image['src_path']).resolve()==Path(root).resolve()/REVIEW_SOURCE,
+            'P00 wrong/stale publication review source')
+    bound_image(image['binary'])
+    require(type(proof.get('discovery')) is list and len(proof['discovery'])==len(images)
+            and type(proof.get('normal')) is list and len(proof['normal'])==len(images),
+            'P00 missing publication review discovery/normal records')
+    def log(row, limit=1024*1024):
+        require(row.get('status')=='passed' and type(row.get('exit_code')) is int
+                and row['exit_code']==0 and row.get('timed_out') is False,
+                'P00 publication review process failed')
+        expected=row['log'];bound_image(expected)
+        with Path(expected['path']).open('rb') as stream:
+            raw=stream.read(limit+1)
+        require(len(raw)<=limit and len(raw)==expected['bytes']
+                and hashlib.sha256(raw).hexdigest()==expected['sha256'],
+                'P00 publication review log bytes/quota changed')
+        bound_image(expected)
+        return raw.decode('utf-8')
+    pair=proof['discovery'][index]
+    discovered=log(pair['all']);ignored=log(pair['ignored'])
+    require(Counter(line for line in discovered.splitlines() if line.strip())
+            ==Counter([*(name+': test' for name in REVIEW_METHODS),'5 tests, 0 benchmarks']),
+            'P00 missing/duplicate/unknown publication review discovery')
+    require([line for line in ignored.splitlines() if line.strip()]==['0 tests, 0 benchmarks'],
+            'P00 ignored publication review method')
+    expected=Counter((name,'ok') for name in REVIEW_METHODS)
+    normal=proof['normal'][index]
+    require(Counter(parse_outcomes(log(normal))['events'])==expected,
+            'P00 missing/duplicate/failed publication review normal method')
+    cargo=log(record,16*1024*1024)
+    header=re.compile(r'^\s*Running tests/publication_review_contract\.rs \((?:[^\r\n]*[/\\])?'
+                      +re.escape(Path(image['binary']['path']).name)+r'\)\s*$')
+    sections=[];selected=None
+    for line in cargo.splitlines(keepends=True):
+        if re.match(r'^\s*(Running |Doc-tests )',line):
+            if selected is not None:
+                sections.append(''.join(selected));selected=None
+            if header.fullmatch(line):
+                selected=[]
+        elif selected is not None:
+            selected.append(line)
+    if selected is not None:
+        sections.append(''.join(selected))
+    require(len(sections)==1 and Counter(parse_outcomes(sections[0])['events'])==expected,
+            'P00 missing/duplicate/failed publication review Cargo method')
+    bound_image(image['binary'])
+    return {'image':image,'methods':list(REVIEW_METHODS),'unique_methods':5,
+            'discovery':pair,'normal_log':normal['log'],'cargo_log':record['log']}
+
 def qualify(root, record, p01_proof, context, parse_outcomes):
     ctx=read(bound(context['binding'])['path'])
     require(witness(root,ctx['witness']['receipt']['path'],ctx['source_sha256'])==ctx['witness'],
@@ -294,11 +356,12 @@ def qualify(root, record, p01_proof, context, parse_outcomes):
     require(Counter(events)==Counter((name,'ok') for name in cat['methods']), 'P00 unknownskip/missing named outcome')
     rows=[observe_record(root,record,image,ctx),observe_record(root,normal,image,ctx)]
     require(rows[0]['process']['directory']!=rows[1]['process']['directory'],'P00 reused process fixture')
+    review=review_presence_observation(root,record,proof,parse_outcomes)
     require(binding(proof_path)==proof_before,'P00 P01 proof changed during qualification')
     return {'schema':1,'context':context,'witness':ctx['witness'],'methods':cat['methods'],
             'Cargo_and_normal_are_separate_process_observations':True,'unique_methods':6,
             'method_observations':12,'PASS_observations':12,'FAIL':0,'ignored':0,'UNRUN':0,'records':rows,
-            'p01_proof':proof_before,'source_sha256':ctx['source_sha256']}
+            'p01_proof':proof_before,'source_sha256':ctx['source_sha256'],'publication_review':review}
 
 def validate(root, record, p01_proof, parse_outcomes):
     require('p00_context' in record and 'p00_main_admission' in record,'P00 qualification missing')

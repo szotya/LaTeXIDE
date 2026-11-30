@@ -3,6 +3,7 @@ from pathlib import Path
 import importlib.util
 import json
 import os
+import copy
 import tempfile
 import unittest
 from unittest import mock
@@ -10,6 +11,14 @@ from unittest import mock
 ROOT=Path(__file__).resolve().parents[2]
 spec=importlib.util.spec_from_file_location('p00_fixture_contract',ROOT/'integration/registry/p00_main_fixture.py')
 p00=importlib.util.module_from_spec(spec);spec.loader.exec_module(p00)
+parser_spec=importlib.util.spec_from_file_location('publication_libtest_parser',ROOT/'integration/registry/p01_ci.py')
+parser=importlib.util.module_from_spec(parser_spec);parser_spec.loader.exec_module(parser)
+REVIEW_METHODS=tuple('workspace::analysis::publication_review_tests::'+name for name in (
+    'publication_unrelated_dirty_buffer_does_not_consume_analysis_overlay_budget',
+    'publication_recovery_and_explicit_reopen_qualify_saved_baseline_without_save_ack',
+    'publication_section_windows_require_a_verified_frontier_and_mandatory_title',
+    'publication_preview_normalizes_crlf_and_rejects_invalid_text_and_retained_total',
+    'publication_preview_accounts_for_encoded_bom_crlf_result_size'))
 
 class MainFixtureContracts(unittest.TestCase):
     def setUp(self):
@@ -92,10 +101,14 @@ class MainFixtureContracts(unittest.TestCase):
         """Inert closing-scope model;archive/process validation is not attested."""
         proof=self.root/'proof.json';context_path=self.root/'context.json';log=self.root/'normal.log'
         catalog=p00.catalog(ROOT,'darwin')
-        text='\n'.join('test '+name+' ... ok' for name in catalog['methods'])+'\n'
+        text='\nrunning 6 tests\n'+'\n'.join('test '+name+' ... ok' for name in catalog['methods'])+'\n'
+        text+='test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n'
         log.write_text(text)
         data={'images':[{'target':'latexide_ffi','src_path':str(ROOT/'crates/latexide-ffi/src/lib.rs'),'fresh':False}],
               'normal':[{'inert_role':'normal','log':p00.binding(log)}],'inert_tag':0}
+        review=self.publication_presence_fixture()
+        data['images']+=review['images'];data['normal']+=review['normal']
+        data['discovery']=[{},*review['discovery']]
         p00.write(proof,data)
         ctx={'witness':{'receipt':{'path':str(self.root/'unused-inert-witness')}},'source_sha256':'2'*64}
         p00.write(context_path,ctx);context={'binding':p00.binding(context_path)}
@@ -107,15 +120,93 @@ class MainFixtureContracts(unittest.TestCase):
         def observe_model(root,record,image,context):
             return {'process':{'directory':str(self.root/record['inert_role'])}}
         def parse_model(raw):
-            self.assertEqual(raw,text)
-            return {'events':[(name,'ok') for name in catalog['methods']]}
+            return parser.libtest_observation(raw)
         def qualify(returned_witness=None):
             with mock.patch.object(p00,'read',side_effect=context_model), \
                  mock.patch.object(p00,'witness',return_value=ctx['witness'] if returned_witness is None else returned_witness), \
                  mock.patch.object(p00,'catalog',return_value=catalog), \
                  mock.patch.object(p00,'observe_record',side_effect=observe_model):
-                return p00.qualify(ROOT,{'inert_role':'cargo'},proof,context,parse_model)
+                return p00.qualify(ROOT,{'inert_role':'cargo','log':review['cargo_log'],
+                    'status':'passed','exit_code':0,'timed_out':False},proof,context,parse_model)
         return proof,original,changed,qualify
+
+    def publication_presence_fixture(self):
+        binary=self.root/'publication_review_contract-inert'
+        binary.write_bytes(b'OPAQUE INERT IMAGE; NEVER EXECUTED')
+        image={'target':'publication_review_contract',
+               'src_path':str(ROOT/'crates/latexide-core/tests/publication_review_contract.rs'),
+               'fresh':False,'binary':p00.binding(binary)}
+        normal='\nrunning 5 tests\n'+''.join('test '+name+' ... ok\n' for name in REVIEW_METHODS)
+        normal+='test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n'
+        texts={'normal':normal,'all':''.join(name+': test\n' for name in REVIEW_METHODS)+'\n5 tests, 0 benchmarks\n',
+               'ignored':'\n0 tests, 0 benchmarks\n',
+               'cargo':'     Running tests/publication_review_contract.rs (target/debug/deps/'+binary.name+')\n'+normal}
+        rows={}
+        for role,raw in texts.items():
+            path=self.root/('publication-'+role+'.log');path.write_bytes(raw.encode('utf-8'))
+            rows[role]={'status':'passed','exit_code':0,'timed_out':False,'log':p00.binding(path)}
+        return {'images':[image],'normal':[rows['normal']],
+                'discovery':[{'all':rows['all'],'ignored':rows['ignored']}],
+                'cargo_log':rows['cargo']['log']}
+
+    def test_missing_publication_image_cannot_qualify_main6(self):
+        proof,_,_,qualify=self.qualification_body_fixture()
+        data=json.loads(proof.read_text());data['images'].pop();data['normal'].pop();data['discovery'].pop()
+        proof.write_text(json.dumps(data))
+        with self.assertRaisesRegex(ValueError,'missing/duplicate publication review image'):
+            qualify()
+
+    def observe_publication(self,proof):
+        record={'status':'passed','exit_code':0,'timed_out':False,'log':proof['cargo_log']}
+        return p00.review_presence_observation(ROOT,record,proof,parser.libtest_observation)
+
+    def test_all_five_publication_ids_are_required_in_discovery_normal_and_cargo(self):
+        proof=self.publication_presence_fixture()
+        self.assertEqual(self.observe_publication(proof)['methods'],list(REVIEW_METHODS))
+        for name in REVIEW_METHODS:
+            for role in ('discovery','normal','cargo'):
+                with self.subTest(method=name,role=role):
+                    changed=copy.deepcopy(proof)
+                    row=(changed['discovery'][0]['all'] if role=='discovery' else
+                         changed['normal'][0] if role=='normal' else {'log':changed['cargo_log']})
+                    path=Path(row['log']['path']);original=path.read_bytes()
+                    needle=(name+': test\n' if role=='discovery' else 'test '+name+' ... ok\n').encode()
+                    path.write_bytes(original.replace(needle,b''));row['log']=p00.binding(path)
+                    if role=='cargo':
+                        changed['cargo_log']=row['log']
+                    try:
+                        with self.assertRaises(ValueError):
+                            self.observe_publication(changed)
+                    finally:
+                        path.write_bytes(original)
+
+    def test_zero_duplicate_ignored_foreign_stale_or_changed_review_evidence_refuses(self):
+        proof=self.publication_presence_fixture()
+        for field,value in (('fresh',True),('target','another_image'),('src_path',str(self.root/'foreign.rs'))):
+            changed=copy.deepcopy(proof);changed['images'][0][field]=value
+            with self.subTest(field=field),self.assertRaises(ValueError):
+                self.observe_publication(changed)
+        changed=copy.deepcopy(proof);changed['images']*=2
+        with self.assertRaises(ValueError):self.observe_publication(changed)
+        for role,raw in (
+                ('all','\n0 tests, 0 benchmarks\n'),
+                ('all',REVIEW_METHODS[0]+': test\n'+Path(proof['discovery'][0]['all']['log']['path']).read_text()),
+                ('ignored',REVIEW_METHODS[0]+': test\n\n1 test, 0 benchmarks\n')):
+            changed=copy.deepcopy(proof);row=changed['discovery'][0][role]
+            path=Path(row['log']['path']);original=path.read_bytes();path.write_text(raw);row['log']=p00.binding(path)
+            try:
+                with self.assertRaises(ValueError):self.observe_publication(changed)
+            finally:path.write_bytes(original)
+        for state,exit_code,timed in [('failed',1,False),('timed_out',-9,True)]:
+            changed=copy.deepcopy(proof);changed['normal'][0].update(status=state,exit_code=exit_code,timed_out=timed)
+            with self.assertRaises(ValueError):self.observe_publication(changed)
+        for role in ('all','normal','cargo'):
+            row=(proof['discovery'][0]['all'] if role=='all' else proof['normal'][0]
+                 if role=='normal' else {'log':proof['cargo_log']})
+            path=Path(row['log']['path']);original=path.read_bytes();path.write_bytes(original+b'changed')
+            try:
+                with self.assertRaises(ValueError):self.observe_publication(proof)
+            finally:path.write_bytes(original)
 
     def test_post_bound_pre_read_proof_swap_refuses(self):
         proof,original,changed,qualify=self.qualification_body_fixture()
