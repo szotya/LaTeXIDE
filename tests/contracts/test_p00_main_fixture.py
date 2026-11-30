@@ -127,7 +127,7 @@ class MainFixtureContracts(unittest.TestCase):
                  mock.patch.object(p00,'catalog',return_value=catalog), \
                  mock.patch.object(p00,'observe_record',side_effect=observe_model):
                 return p00.qualify(ROOT,{'inert_role':'cargo','log':review['cargo_log'],
-                    'status':'passed','exit_code':0,'timed_out':False},proof,context,parse_model)
+                    'status':'passed','exit_code':0,'timed_out':False},proof,context,parse_model,parser.parse_discovery)
         return proof,original,changed,qualify
 
     def publication_presence_fixture(self):
@@ -156,9 +156,21 @@ class MainFixtureContracts(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'missing/duplicate publication review image'):
             qualify()
 
+    def test_required_presence_uses_canonical_footerless_terse_discovery(self):
+        proof=self.publication_presence_fixture()
+        for role,raw in [('all',''.join(name+': test\n' for name in REVIEW_METHODS)),('ignored','')]:
+            row=proof['discovery'][0][role];path=Path(row['log']['path'])
+            path.write_bytes(raw.encode('utf-8'));row['log']=p00.binding(path)
+        self.assertEqual(self.observe_publication(proof)['methods'],list(REVIEW_METHODS))
+        path=Path(proof['discovery'][0]['all']['log']['path'])
+        path.write_bytes(path.read_bytes()+b'UNKNOWN DISCOVERY OUTPUT\n')
+        proof['discovery'][0]['all']['log']=p00.binding(path)
+        with self.assertRaisesRegex(ValueError,'Unknown P01 discovery output'):
+            self.observe_publication(proof)
+
     def observe_publication(self,proof):
         record={'status':'passed','exit_code':0,'timed_out':False,'log':proof['cargo_log']}
-        return p00.review_presence_observation(ROOT,record,proof,parser.libtest_observation)
+        return p00.review_presence_observation(ROOT,record,proof,parser.libtest_observation,parser.parse_discovery)
 
     def test_actual_execute_step_command_log_schema_preserves_review_presence_and_tamper_refusal(self):
         verifier_spec=importlib.util.spec_from_file_location('publication_command_log_verify',ROOT/'integration/registry/verify.py')

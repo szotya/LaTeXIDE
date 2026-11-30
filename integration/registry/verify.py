@@ -254,7 +254,8 @@ def run_checks(root, source_paths, steps, log_dir, timeout, artifact_roots=()):
                             p01_proof=root / step["p01_cohort"]["proof"] if step.get("p01_cohort") else None)
                     if p00_context is not None:
                         record["p00_main_admission"] = p00_main.qualify(root, record,
-                            root / step["p01_cohort"]["proof"], p00_context, p01_ci.libtest_observation)
+                            root / step["p01_cohort"]["proof"], p00_context,
+                            p01_ci.libtest_observation, p01_ci.parse_discovery)
                         p00_main.write(root / step["p00_main_cohort"]["proof"], record["p00_main_admission"])
                     artifacts = capture_artifacts(root, step, run_id, allowed_roots)
                     if artifacts:
@@ -597,7 +598,8 @@ def finalize_report(root, report, steps, artifact_roots=()):
         current = source_identity(root, lambda: discover_sources(root))
         for step, record in zip(steps, report["checks"]):
             if step.get("p00_main_cohort") and record.get("status") == "passed":
-                p00_main.validate(root, record, Path(root) / step["p01_cohort"]["proof"], p01_ci.libtest_observation)
+                p00_main.validate(root, record, Path(root) / step["p01_cohort"]["proof"],
+                                  p01_ci.libtest_observation, p01_ci.parse_discovery)
         validation = evidence.revalidate_report(root, report, current, steps, artifact_roots)
         report["evidence_validation"] = validation
         report["capability_inventory"] = readiness.capability_inventory(root)
@@ -644,7 +646,8 @@ def finalize_report(root, report, steps, artifact_roots=()):
         try:
             for step, record in zip(steps, report["checks"]):
                 if step.get("p00_main_cohort") and record.get("status") == "passed":
-                    p00_main.validate(root, record, Path(root) / step["p01_cohort"]["proof"], p01_ci.libtest_observation)
+                    p00_main.validate(root, record, Path(root) / step["p01_cohort"]["proof"],
+                                      p01_ci.libtest_observation, p01_ci.parse_discovery)
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
             report["status"] = "failed"
             report["evidence_validation"] = {"schema": 1, "status": "stale_artifact", "reason": str(error)}

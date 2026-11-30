@@ -280,7 +280,7 @@ def observe_record(root, record, image, context):
     markers=marker_observation(raw,spec,launch,catalog(root))
     return {'process':obs,'image':image,'markers':markers,'raw':record['log']}
 
-def review_presence_observation(root, record, proof, parse_outcomes):
+def review_presence_observation(root, record, proof, parse_outcomes, parse_discovery):
     """Required Mac Main6 review coverage, in addition to P01's generic runner."""
     images=proof['images']
     matches=[(i,image) for i,image in enumerate(images) if image['target']=='publication_review_contract']
@@ -313,10 +313,9 @@ def review_presence_observation(root, record, proof, parse_outcomes):
         return raw.decode('utf-8')
     pair=proof['discovery'][index]
     discovered=log(pair['all']);ignored=log(pair['ignored'])
-    require(Counter(line for line in discovered.splitlines() if line.strip())
-            ==Counter([*(name+': test' for name in REVIEW_METHODS),'5 tests, 0 benchmarks']),
+    require(Counter(parse_discovery(discovered))==Counter(REVIEW_METHODS),
             'P00 missing/duplicate/unknown publication review discovery')
-    require([line for line in ignored.splitlines() if line.strip()]==['0 tests, 0 benchmarks'],
+    require(parse_discovery(ignored)==[],
             'P00 ignored publication review method')
     expected=Counter((name,'ok') for name in REVIEW_METHODS)
     normal=proof['normal'][index]
@@ -342,7 +341,7 @@ def review_presence_observation(root, record, proof, parse_outcomes):
     return {'image':image,'methods':list(REVIEW_METHODS),'unique_methods':5,
             'discovery':pair,'normal_log':normal['log'],'cargo_log':record['log']}
 
-def qualify(root, record, p01_proof, context, parse_outcomes):
+def qualify(root, record, p01_proof, context, parse_outcomes, parse_discovery):
     ctx=read(bound(context['binding'])['path'])
     require(witness(root,ctx['witness']['receipt']['path'],ctx['source_sha256'])==ctx['witness'],
             'P00 admitted witness changed')
@@ -363,16 +362,16 @@ def qualify(root, record, p01_proof, context, parse_outcomes):
     require(Counter(events)==Counter((name,'ok') for name in cat['methods']), 'P00 unknownskip/missing named outcome')
     rows=[observe_record(root,record,image,ctx),observe_record(root,normal,image,ctx)]
     require(rows[0]['process']['directory']!=rows[1]['process']['directory'],'P00 reused process fixture')
-    review=review_presence_observation(root,record,proof,parse_outcomes)
+    review=review_presence_observation(root,record,proof,parse_outcomes,parse_discovery)
     require(binding(proof_path)==proof_before,'P00 P01 proof changed during qualification')
     return {'schema':1,'context':context,'witness':ctx['witness'],'methods':cat['methods'],
             'Cargo_and_normal_are_separate_process_observations':True,'unique_methods':6,
             'method_observations':12,'PASS_observations':12,'FAIL':0,'ignored':0,'UNRUN':0,'records':rows,
             'p01_proof':proof_before,'source_sha256':ctx['source_sha256'],'publication_review':review}
 
-def validate(root, record, p01_proof, parse_outcomes):
+def validate(root, record, p01_proof, parse_outcomes, parse_discovery):
     require('p00_context' in record and 'p00_main_admission' in record,'P00 qualification missing')
-    expected=qualify(root,record,p01_proof,record['p00_context'],parse_outcomes)
+    expected=qualify(root,record,p01_proof,record['p00_context'],parse_outcomes,parse_discovery)
     require(expected==record['p00_main_admission'],'P00 retained qualification changed')
     return expected
 
