@@ -3,6 +3,7 @@ import copy
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import stat
 from types import SimpleNamespace
@@ -14,6 +15,8 @@ ROOT = Path(__file__).resolve().parents[2]
 IDS = ["os_subprocess_boundary_probe", "review_focus_r2",
        "security_service::execution::tests::compiler_adapter_real_tex_offline",
        "security_service::generation::tex_tests::generation_real_tex_offline"]
+CORE_IDS = ["services::security::execution::tests::compiler_adapter_real_tex_offline",
+            "services::security::generation::tex_tests::generation_real_tex_offline"]
 P01_NORMAL_EXCLUSIONS = [
     "durable_contract::durable_crash_child",
     "durable_contract::durable_own_child_exit_matrix_preserves_last_caller_observed_ack",
@@ -40,12 +43,14 @@ class P18CIContract(unittest.TestCase):
         self.assertTrue(path.is_file(), "P18 CI qualification is missing")
         return load("p18_ci_contract", path)
 
-    def log(self, ids=IDS):
-        return "     Running tests/security_policy_contract.rs (target/debug/deps/security_policy_contract-123abc)\n" + "\n".join(f"test {name} ... ok" for name in ids) + f"\ntest result: ok. {len(ids)} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n"
+    def log(self, ids=IDS, core_ids=CORE_IDS):
+        def partition(entry,binary,selected):
+            return f"     Running {entry} (target/debug/deps/{binary})\n" + "\n".join(f"test {name} ... ok" for name in selected) + f"\ntest result: ok. {len(selected)} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n"
+        return partition("unittests src/lib.rs","latexide_core-123abc",core_ids)+partition("tests/security_policy_contract.rs","security_policy_contract-123abc",ids)
 
     def test_all_four_required_parent_cases_must_pass_once(self):
         gate = self.gate()
-        self.assertEqual(gate.validate_workspace_log(self.log()), IDS)
+        self.assertEqual(gate.validate_workspace_log(self.log()), CORE_IDS+IDS)
         for ids in (IDS[:-1], IDS + [IDS[0]], ["another_test"]):
             with self.subTest(ids=ids), self.assertRaises(ValueError):
                 gate.validate_workspace_log(self.log(ids))
@@ -57,6 +62,106 @@ class P18CIContract(unittest.TestCase):
                      self.log(IDS + ["p18_os_probe_child"]), ""):
             with self.subTest(text=text), self.assertRaises(ValueError):
                 gate.validate_workspace_log(text)
+
+    def test_core_unit_methods_cannot_be_missing_duplicate_or_foreign(self):
+        gate=self.gate()
+        for ids in ([],CORE_IDS[:-1],CORE_IDS+[CORE_IDS[0]],["foreign_method"]):
+            with self.subTest(ids=ids),self.assertRaises(ValueError):gate.validate_workspace_log(self.log(core_ids=ids))
+
+    def fixture(self, gate, root):
+        """Opaque image/identity bytes exercise readers; no Rust, TeX or process runs."""
+        prefix=root/'toolkit/texlive';prefix.mkdir(parents=True)
+        (prefix/'inert-tool').write_bytes(b'SYNTHETIC TOOL; NEVER EXECUTED')
+        (prefix.parent/'provision.json').write_text(json.dumps({'schema':1,'prefix':str(prefix),
+            'toolchain':gate.toolchain_state(prefix)}))
+        env={'LATEXIDE_P18_TEX_PREFIX':str(prefix),'LATEXIDE_P18_TEX_RUN':'inert-caller'}
+        for phase in (2,3):
+            directory=root/f'phase{phase}';directory.mkdir(mode=0o700);(directory/'artifacts').mkdir(mode=0o700)
+            env[f'LATEXIDE_P18_PHASE{phase}_ROOT']=str(directory)
+        context={'source_sha256':'a'*64,'verification_run_id':'b'*32,'tool':{'scope':'inert caller tool'}}
+        env=gate.cargo_environment(env,context,['inert-tool','test'])
+        image_paths=[]
+        def bind(path):
+            value=gate.file_binding(path)
+            if os.name=='nt':
+                if Path(value['path']) in image_paths:value['mode']=0o700
+                elif Path(path).name=='RUN-IDENTITY.tsv':value['mode']=0o600
+            return value
+        images=[];markers=[];rows=[]
+        for index,(role,spec) in enumerate(gate.IMAGE_METHODS.items()):
+            image=root/'target'/f'{spec["target"]}-a123bc';image.parent.mkdir(exist_ok=True)
+            image.write_bytes(b'SYNTHETIC INERT IMAGE '+role.encode());image.chmod(0o700);image_paths.append(image)
+            source=root/spec['source'];source.parent.mkdir(parents=True,exist_ok=True);source.write_bytes(b'OPAQUE SOURCE; NOT COMPILED')
+            images.append({'target':spec['target'],'src_path':str(source),'fresh':False,'binary':bind(image)})
+            for phase in (2,3):
+                run=gate.fixture_run(env[f'LATEXIDE_P18_PHASE{phase}_ROOT'],env['LATEXIDE_P18_TEX_RUN'],role,phase)
+                run.mkdir(mode=0o700)
+                fields=[gate.IDENTITY_SCHEMA,str(phase),role,gate.METHOD_ROLES[phase],spec['methods'][phase],
+                    env['LATEXIDE_P18_SOURCE_SHA256'],env['LATEXIDE_P18_VERIFICATION_RUN_ID'],
+                    env['LATEXIDE_P18_FIXTURE_NONCE'],env['LATEXIDE_P18_PROVISION_SHA256'],str(6101+index),'4000',
+                    str(image),str(run),env['LATEXIDE_P18_TEX_RUN'],str(prefix)]
+                row=dict(zip(gate.IDENTITY_FIELDS,fields));rows.append(row)
+                identity=run/'RUN-IDENTITY.tsv';identity.write_bytes(('\t'.join(fields)+'\n').encode());identity.chmod(0o600)
+                markers.extend([f'P18_PHASE{phase}_TEX_IDENTITY='+ '\t'.join(fields),f'P18_PHASE{phase}_TEX_ARTIFACTS={run}'])
+        return env,context,images,rows,self.log()+'\n'.join(markers)+'\n',bind
+
+    def test_per_image_method_namespaces_are_distinct_exclusive_and_reader_bound(self):
+        gate=self.gate()
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory).resolve();env,_,images,rows,raw,bind=self.fixture(gate,root)
+            observed=gate.validate_fixture_runs(root,env,raw,CORE_IDS+IDS,images,cargo_parent=4000,binder=bind)
+            self.assertEqual(set(observed),{('core-unit',2),('core-unit',3),('security-policy',2),('security-policy',3)})
+            self.assertEqual(len({row['run_path'] for row in rows}),4)
+            before={p:hashlib.sha256(p.read_bytes()).hexdigest() for p in root.glob('phase*/artifacts/*/RUN-IDENTITY.tsv')}
+            for row in rows:
+                with self.assertRaises(FileExistsError):Path(row['run_path']).mkdir(mode=0o700)
+            self.assertEqual(before,{p:hashlib.sha256(p.read_bytes()).hexdigest() for p in before})
+            swapped=raw.replace(rows[0]['run_path'],rows[2]['run_path'])
+            with self.assertRaises(ValueError):gate.validate_fixture_runs(root,env,swapped,CORE_IDS+IDS,images,cargo_parent=4000,binder=bind)
+
+    def test_source_image_method_parent_nonce_and_provision_cannot_be_substituted(self):
+        gate=self.gate()
+        changes={'source_sha256':'c'*64,'verification_run_id':'c'*32,'fixture_nonce':'c'*64,
+                 'provision_sha256':'c'*64,'rust_parent_pid':'4001','image_role':'unregistered',
+                 'method_id':'unknown_method','method_role':'unknown_role','run_label':'foreign'}
+        for field,value in changes.items():
+            with self.subTest(field=field),tempfile.TemporaryDirectory() as directory:
+                root=Path(directory).resolve();env,_,images,rows,raw,bind=self.fixture(gate,root)
+                old='\t'.join(rows[0][key] for key in gate.IDENTITY_FIELDS);row={**rows[0],field:value}
+                new='\t'.join(row[key] for key in gate.IDENTITY_FIELDS)
+                # Refreshing the observed identity bytes cannot change the caller's authority.
+                (Path(rows[0]['run_path'])/'RUN-IDENTITY.tsv').write_bytes((new+'\n').encode())
+                with self.assertRaises(ValueError):gate.validate_fixture_runs(root,env,raw.replace(old,new),CORE_IDS+IDS,images,cargo_parent=4000,binder=bind)
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory).resolve();env,_,images,rows,raw,bind=self.fixture(gate,root)
+            old='\t'.join(rows[0][key] for key in gate.IDENTITY_FIELDS)
+            row={**rows[0],'binary_path':rows[2]['binary_path']};new='\t'.join(row[key] for key in gate.IDENTITY_FIELDS)
+            with self.assertRaises(ValueError):gate.validate_fixture_runs(root,env,raw.replace(old,new),CORE_IDS+IDS,images,cargo_parent=4000,binder=bind)
+
+    def test_missing_duplicate_stale_and_normal_parent_proofs_fail_closed(self):
+        gate=self.gate()
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory).resolve();env,_,images,rows,raw,bind=self.fixture(gate,root)
+            marker=next(line for line in raw.splitlines(True) if line.startswith('P18_PHASE2_TEX_IDENTITY='))
+            for changed in (raw.replace(marker,''),raw+marker):
+                with self.assertRaises(ValueError):gate.validate_fixture_runs(root,env,changed,CORE_IDS+IDS,images,cargo_parent=4000,binder=bind)
+            stale=copy.deepcopy(images);stale[0]['fresh']=True
+            with self.assertRaises(ValueError):gate.validate_fixture_runs(root,env,raw,CORE_IDS+IDS,stale,cargo_parent=4000,binder=bind)
+            normal_raw='\n'.join(line for line in raw.splitlines() if not line.startswith('P18_') or 'security-policy' not in line)+'\n'
+            gate.validate_fixture_runs(root,env,normal_raw,CORE_IDS,[images[0]],child_pid=6101,driver_pid=4000,binder=bind)
+            with self.assertRaises(ValueError):gate.validate_fixture_runs(root,env,normal_raw,CORE_IDS,[images[0]],child_pid=6102,driver_pid=4000,binder=bind)
+            with self.assertRaises(ValueError):gate.validate_fixture_runs(root,env,normal_raw,CORE_IDS,[images[0]],child_pid=6101,driver_pid=4001,binder=bind)
+
+    def test_fixture_provision_is_derived_only_from_unchanged_caller_context(self):
+        gate=self.gate()
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory).resolve();env,context,_,_,_,_=self.fixture(gate,root)
+            self.assertEqual(gate.cargo_environment(env,context,['inert-tool','test']),env)
+            for changed in ({**context,'source_sha256':'c'*64},{**context,'verification_run_id':'c'*32}):
+                with self.assertRaises(ValueError):gate.cargo_environment(env,changed,['inert-tool','test'])
+            with self.assertRaises(ValueError):gate.cargo_environment(env,context,['inert-tool','changed'])
+            partial=dict(env);partial.pop('LATEXIDE_P18_FIXTURE_NONCE')
+            with self.assertRaises(ValueError):gate.cargo_environment(partial,context,['inert-tool','test'])
 
     def macos_profile(self, p01_state="absent"):
         verify = load("p18_profile_contract", ROOT / "integration/registry/verify.py")
@@ -249,4 +354,4 @@ class P18CIContract(unittest.TestCase):
     def test_duplicate_short_names_and_native_diagnostics_in_other_targets_do_not_count(self):
         gate = self.gate()
         foreign = "     Running tests/another_contract.rs (target/debug/deps/another_contract-456def)\ntest review_focus_r2 ... ok\ntest macos::review_focus_r1 ... CoreGraphics diagnostic\nok\n"
-        self.assertEqual(gate.validate_workspace_log(foreign + self.log() + foreign), IDS)
+        self.assertEqual(gate.validate_workspace_log(foreign + self.log() + foreign), CORE_IDS + IDS)

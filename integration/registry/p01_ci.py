@@ -48,7 +48,9 @@ OWN_ENV = ("P01_CHILD_ROOT", "P01_CHILD_MODE", "P01_CHILD_PHASE", "P01_CHILD_PRO
            "P01_CHILD_STORAGE", "P01_CHILD_CASE", "P01_CHILD_NONCE", "P01_RUN_NONCE",
            "P01_DURABLE_SCRATCH", "P01_RUNTIME_SCRATCH")
 P18_ENV = ("LATEXIDE_P18_PHASE2_ROOT", "LATEXIDE_P18_PHASE3_ROOT",
-           "LATEXIDE_P18_TEX_PREFIX", "LATEXIDE_P18_TEX_RUN")
+           "LATEXIDE_P18_TEX_PREFIX", "LATEXIDE_P18_TEX_RUN",
+           "LATEXIDE_P18_SOURCE_SHA256", "LATEXIDE_P18_FIXTURE_NONCE",
+           "LATEXIDE_P18_PROVISION_SHA256", "LATEXIDE_P18_VERIFICATION_RUN_ID")
 
 
 _p02_adapter = None
@@ -174,6 +176,10 @@ def prepare_record(record, expected_argv, run_id, source_sha256, tool):
             "verification_run_id": run_id, "source_sha256": source_sha256, "tool": tool}
     if "p18_environment" in record:
         context["p18_environment"] = record["p18_environment"]
+        if record["p18_environment"]:
+            require(type(record.get("child_pid")) is int and record["child_pid"] > 0,
+                    "P18 Cargo parent process identity")
+            context["p18_cargo_pid"] = record["child_pid"]
     if "f05_namespace" in record:
         context["f05_namespace"] = record["f05_namespace"]
     return context
@@ -311,45 +317,52 @@ def _directory_binding(path, private=False, *, owner=None):
             "uid": s.st_uid, "mode": _mode(path)}
 
 
-def _p18_outputs(env, raw, ids, require_markers=True):
-    """Seal the actual marker-selected runs; PDF semantics remain the P18 gate."""
+def p18_cargo_environment(env, context, command):
+    return _p18_module().cargo_environment(env, context, command)
+
+
+def _p18_outputs(env, raw, ids, images, context, execution=None, *, cargo=False, driver_pid=None):
+    """Seal only predeclared image/method runs;never select paths from observed markers."""
+    p18 = _p18_module()
+    require(env["LATEXIDE_P18_SOURCE_SHA256"] == context["source_sha256"] and
+            env["LATEXIDE_P18_VERIFICATION_RUN_ID"] == context["verification_run_id"],
+            "P18 source/run context changed")
+    runs = p18.validate_fixture_runs(context["cwd"], env, raw, ids, images,
+        cargo_parent=context.get("p18_cargo_pid") if cargo else None,
+        child_pid=None if cargo else execution.get("child_pid"),
+        driver_pid=driver_pid, binder=binding)
     outputs = {}
-    for phase, method in zip((2, 3), _p18_module().REQUIRED[2:]):
+    for (image_role, phase), observed in runs.items():
         root = Path(env[f"LATEXIDE_P18_PHASE{phase}_ROOT"])
-        markers = re.findall(r"P18_PHASE" + str(phase) + r"_TEX_ARTIFACTS=([^\r\n]+)", raw)
-        if method not in ids:
-            require(not markers, "Foreign P18 phase marker")
-            continue
-        run = root / "artifacts" / env["LATEXIDE_P18_TEX_RUN"]
+        run = p18.fixture_run(root, env["LATEXIDE_P18_TEX_RUN"], image_role, phase)
+        require(str(run.resolve(strict=True)) == observed["run"], "P18 canonical run identity changed")
         private_path(run, root, directory=True)
-        require(markers in ([str(run)], [str(run.resolve(strict=True))]) or (not require_markers and not markers),
-                "Missing/stale P18 invocation proof")
         directories, files = [_directory_binding(run, owner=root)], []
         for path in sorted(run.rglob("*")):
             require(not path.is_symlink(), "P18 proof symlink")
-            if path.is_dir():
-                directories.append(_directory_binding(path, owner=run))
-            else:
-                files.append(binding(private_path(path, run)))
+            if path.is_dir():directories.append(_directory_binding(path, owner=run))
+            else:files.append(binding(private_path(path, run)))
         for role in ("control", "protected"):
             directory = role if phase == 2 else role + "-generation"
             pdf = private_path(run / directory / "output/main.pdf", run)
             require(pdf.stat().st_size > 0, "Missing P18 compiler PDF bytes")
-        if phase == 3:
-            binding(private_path(run / "generation-publication.receipt", run))
-        outputs[str(phase)] = {"directories": directories, "files": files}
+        if phase == 3:binding(private_path(run / "generation-publication.receipt", run))
+        key = image_role + ":" + str(phase) if cargo else str(phase)
+        outputs[key] = {"directories": directories, "files": files, "identity": observed["identity"],
+                        "image": observed["image"], "method_id": observed["method_id"], "image_role": image_role}
     return outputs
 
 
-def _p18_inherited(env, raw):
+def _p18_inherited(env, raw, images, context):
     selected = {key: env[key] for key in P18_ENV if key in env}
     if not selected:
-        require(not re.search(r"P18_PHASE[23]_TEX_ARTIFACTS=", raw), "Missing P18 Cargo namespace proof")
+        require(not re.search(r"P18_PHASE[23]_TEX_(?:ARTIFACTS|IDENTITY)=", raw), "Missing P18 Cargo namespace proof")
         return None
     require(set(selected) == set(P18_ENV) and all(type(v) is str for v in selected.values()),
             "Partial P18 invocation environment")
-    require(re.fullmatch(r"[a-zA-Z0-9-]+", selected["LATEXIDE_P18_TEX_RUN"]), "Invalid P18 run label")
     p18 = _p18_module()
+    require(same(selected, p18.cargo_environment(selected, context, context["command"])),
+            "P18 caller source/nonce/provision context changed")
     ids = p18.validate_workspace_log(raw)
     roots = []
     for phase in (2, 3):
@@ -357,37 +370,40 @@ def _p18_inherited(env, raw):
         roots.extend((_directory_binding(root, True), _directory_binding(root / "artifacts", True, owner=root)))
     first, second = (Path(selected[key]).resolve(strict=True) for key in P18_ENV[:2])
     require(not first.is_relative_to(second) and not second.is_relative_to(first), "P18 phase roots overlap")
-    prefix = Path(selected["LATEXIDE_P18_TEX_PREFIX"])
-    private_path(prefix, prefix.parent, directory=True)
+    prefix = Path(selected["LATEXIDE_P18_TEX_PREFIX"]);private_path(prefix, prefix.parent, directory=True)
     receipt = binding(prefix.parent / "provision.json")
-    require(p18.validate_toolchain(prefix) == receipt["sha256"], "P18 toolkit/provision changed")
+    require(p18.validate_toolchain(prefix) == receipt["sha256"] == selected["LATEXIDE_P18_PROVISION_SHA256"],
+            "P18 toolkit/provision changed")
     return {"environment": selected, "directories": roots, "provision": receipt,
             "validator": binding(Path(p18.__file__)),
-            "outputs": _p18_outputs(selected, raw, ids, require_markers=False)}
+            "outputs": _p18_outputs(selected, raw, ids, images, context, cargo=True)}
 
 
-def _p18_namespace(scratch, name, image, context, nonce, command, inherited, create=False):
+def _p18_namespace(scratch, name, image, context, nonce, command, inherited, create=False, *, driver_pid=None):
     directory = Path(scratch) / ("p18-" + name)
+    if create:driver_pid = os.getpid()
+    require(type(driver_pid) is int and driver_pid > 0, "P18 normal driver identity")
     identity = {"phase": name, "verification_run_id": context["verification_run_id"],
                 "source_sha256": context["source_sha256"], "binary": image["binary"],
-                "driver_nonce": nonce, "command": command,
+                "driver_nonce": nonce, "driver_pid": driver_pid, "command": command,
                 "inherited_sha256": hashlib.sha256(json.dumps(inherited, sort_keys=True,
                     separators=(",", ":")).encode()).hexdigest()}
     digest = hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     env = {"LATEXIDE_P18_TEX_PREFIX": inherited["environment"]["LATEXIDE_P18_TEX_PREFIX"],
            "LATEXIDE_P18_TEX_RUN": "p01-" + digest,
+           "LATEXIDE_P18_SOURCE_SHA256": context["source_sha256"],
+           "LATEXIDE_P18_VERIFICATION_RUN_ID": context["verification_run_id"],
+           "LATEXIDE_P18_FIXTURE_NONCE": digest,
+           "LATEXIDE_P18_PROVISION_SHA256": inherited["environment"]["LATEXIDE_P18_PROVISION_SHA256"],
            **{f"LATEXIDE_P18_PHASE{phase}_ROOT": str(directory / ("phase" + str(phase))) for phase in (2, 3)}}
     expected = {"schema": 1, "identity": identity, "environment": env}
     marker = directory / "NAMESPACE.json"
     if create:
-        directory.mkdir(mode=0o700)  # never reuse, remove, or overwrite an invocation
+        directory.mkdir(mode=0o700)
         for phase in (2, 3):
-            root = Path(env[f"LATEXIDE_P18_PHASE{phase}_ROOT"])
-            root.mkdir(mode=0o700)
-            for child in ("artifacts", "fixtures"):
-                (root / child).mkdir(mode=0o700)
-        with marker.open("x", encoding="utf-8") as stream:
-            json.dump(expected, stream, sort_keys=True, indent=2)
+            root = Path(env[f"LATEXIDE_P18_PHASE{phase}_ROOT"]);root.mkdir(mode=0o700)
+            for child in ("artifacts", "fixtures"):(root / child).mkdir(mode=0o700)
+        with marker.open("x", encoding="utf-8") as stream:json.dump(expected, stream, sort_keys=True, indent=2)
         marker.chmod(0o600)
     private_path(directory, scratch, directory=True)
     require(_mode(marker) == 0o600 and not marker.is_symlink() and same(read(marker), expected),
@@ -396,7 +412,7 @@ def _p18_namespace(scratch, name, image, context, nonce, command, inherited, cre
     for phase in (2, 3):
         root = Path(env[f"LATEXIDE_P18_PHASE{phase}_ROOT"])
         directories.extend(_directory_binding(path, True, owner=directory) for path in (root, root / "artifacts", root / "fixtures"))
-    return {"environment": env, "metadata": binding(marker), "directories": directories}
+    return {"environment": env, "metadata": binding(marker), "directories": directories, "driver_pid": driver_pid}
 
 
 def normal_observation(images, discoveries, records, scratch, nonce, context, p18=None):
@@ -415,9 +431,11 @@ def normal_observation(images, discoveries, records, scratch, nonce, context, p1
                     f"P01 {name} {error_field}: {record.get(error_field)!r}")
         namespace = None
         if p18 is not None:
+            retained = record.get("p18_namespace", {})
             namespace = _p18_namespace(scratch, name, image, context, nonce,
-                                       normal_command(image, discovered), p18)
-            namespace["outputs"] = _p18_outputs(namespace["environment"], text(record["log"]["path"]), discovered)
+                                       normal_command(image, discovered), p18, driver_pid=retained.get("driver_pid"))
+            namespace["outputs"] = _p18_outputs(namespace["environment"], text(record["log"]["path"]),
+                discovered, [image], context, record, driver_pid=namespace["driver_pid"])
             require(same(record.get("p18_namespace"), namespace), "P18 normal namespace/proof changed")
             require(same(read(Path(scratch) / (name + ".json")), record), "P18 normal execution record changed")
         else:
@@ -652,7 +670,9 @@ def _normal_final(proof):
         namespace = row.get("p18_namespace")
         if namespace:
             require(same(namespace["outputs"], _p18_outputs(namespace["environment"],
-                text(row["log"]["path"]), row["method_ids"])), "Late P18 output inventory changed")
+                text(row["log"]["path"]), row["method_ids"], [proof["images"][index]],
+                proof["context"], proof["normal"][index], driver_pid=namespace["driver_pid"])),
+                "Late P18 output inventory changed")
             require(same(namespace["metadata"], binding(namespace["metadata"]["path"])), "Late P18 namespace proof changed")
             for directory in namespace["directories"]:
                 require(same(directory, _directory_binding(directory["path"], True,
@@ -694,7 +714,7 @@ def rebuild(root, context, proof, target):
     p18 = proof["p18"]
     require(same(context.get("p18_environment"), p18["environment"] if p18 is not None else {}),
             "P18 Cargo process environment observation changed")
-    require(same(p18, _p18_inherited(context["p18_environment"], raw)),
+    require(same(p18, _p18_inherited(context["p18_environment"], raw, images, context)),
             "P18 inherited Cargo namespace/toolkit/proof changed")
     require(same(proof["images"], images), "P01 emitted image identity changed")
     owned_ids, discovered_total = discovery_observation(images, image, proof["discovery"], scratch, nonce, context)
@@ -730,7 +750,7 @@ def rebuild(root, context, proof, target):
     require(same(proof["source_after"], catalog(root)), "Late cohort source changed")
     require(same(proof["adapter"], binding(Path(__file__))), "Late cohort adapter changed")
     require(same(context["tool"], binding(context["tool"]["path"])), "Late cohort tool changed")
-    require(same(p18, _p18_inherited(context["p18_environment"], raw)),
+    require(same(p18, _p18_inherited(context["p18_environment"], raw, images, context)),
             "Late P18 Cargo namespace/toolkit/proof changed")
     f05_validate_cargo(root, context)
     _normal_final(proof)
@@ -753,7 +773,7 @@ def qualify(root, record, expected_argv, run_id, source_sha256, target, proof_pa
     images, image, raw = build_images(root, context, target)
     require(same(context.get("p18_environment"), {key: env[key] for key in P18_ENV if key in env}),
             "Missing/mismatched P18 Cargo process environment observation")
-    p18 = _p18_inherited(env, raw)
+    p18 = _p18_inherited(env, raw, images, context)
     scratch = Path(context["log"]["path"]).parent / ("p01-cohort-" + run_id)
     scratch.mkdir(mode=0o700)  # exclusive; a stale directory is never reused
     nonce = secrets.token_hex(32)
@@ -799,7 +819,8 @@ def qualify(root, record, expected_argv, run_id, source_sha256, target, proof_pa
         if namespace is not None:
             try:
                 namespace["outputs"] = _p18_outputs(namespace["environment"], text(result["log"]["path"]),
-                    parse_discovery(text(discovery[int(name.removeprefix("normal-"))]["all"]["log"]["path"])))
+                    parse_discovery(text(discovery[int(name.removeprefix("normal-"))]["all"]["log"]["path"])),
+                    [bound_image], context, result, driver_pid=namespace["driver_pid"])
             except (OSError, ValueError) as error:
                 result["p18_namespace_error"] = str(error)
             result["p18_namespace"] = namespace
@@ -846,7 +867,7 @@ def qualify(root, record, expected_argv, run_id, source_sha256, target, proof_pa
     rebuild(root, context, proof, target)
     proof_path.parent.mkdir(parents=True, exist_ok=True)
     with proof_path.open("x", encoding="utf-8", newline="\n") as f:
-        json.dump(proof, f, sort_keys=True, indent=2)
+        json.dump(proof, f, sort_keys=True, separators=(",", ":"))
         f.write("\n")
     return context
 
@@ -1320,7 +1341,7 @@ def main():
 
 
 F05_PATHS = ('crates/latexide-core/src/workspace.rs', 'crates/latexide-core/src/services/recovery/runtime_binding.rs', 'crates/latexide-core/src/services/recovery/ffi_runtime_tests.rs', 'crates/latexide-core/src/services/recovery/runtime_delta.rs', 'crates/latexide-core/src/services/recovery/review_followup_tests.rs', 'crates/latexide-ffi/src/runtime.rs', 'crates/latexide-core/src/services/recovery/pr68_runtime_tests.rs')
-F05_SOURCE_PINS = {'crates/latexide-core/src/workspace.rs': {'sha256': 'ea60b3ee9fae416967d111d46fe49e17a6b33c4b3bfb24172968f2034df6553e', 'bytes': 32003, 'mode': 420}, 'crates/latexide-core/src/services/recovery/runtime_binding.rs': {'sha256': '7df61324995d08e70c398bbb733033668c2fef3310f8f21660f26fa08b1aa01f', 'bytes': 35641, 'mode': 420}, 'crates/latexide-core/src/services/recovery/ffi_runtime_tests.rs': {'sha256': '9a199bb837ecb7dc158268f119f2c896c5192e9d1c75d72e34d68afbc5528a63', 'bytes': 4267, 'mode': 420}, 'crates/latexide-core/src/services/recovery/runtime_delta.rs': {'sha256': 'f69383c812bde8f4c475d7476edbf0bf65133d7cdd8488fc1d1c6d98508fbbd2', 'bytes': 24112, 'mode': 420}, 'crates/latexide-core/src/services/recovery/review_followup_tests.rs': {'sha256': 'da03dfc7fc3ee756822fba929cef3da68f6f90c7e8138b9f48e3e6f5e0423f9b', 'bytes': 22944, 'mode': 420}, 'crates/latexide-ffi/src/runtime.rs': {'sha256': '546f6e2985b4988e0c488badf878cff62a1b1e3d4d833e96d681379fce849616', 'bytes': 16312, 'mode': 420}, 'crates/latexide-core/src/services/recovery/pr68_runtime_tests.rs': {'sha256': 'bdce3dfa5fa70cdc87fea1f7a3feab4fe1490c7f04daa11f9e2193774f1c4b9c', 'bytes': 40761, 'mode': 420}}
+F05_SOURCE_PINS = {'crates/latexide-core/src/workspace.rs': {'sha256': '62849fe8544c792dc3f4692cabc2e0c04402b1ec332e54eeee043ce4611b2a75', 'bytes': 33227, 'mode': 420}, 'crates/latexide-core/src/services/recovery/runtime_binding.rs': {'sha256': '7df61324995d08e70c398bbb733033668c2fef3310f8f21660f26fa08b1aa01f', 'bytes': 35641, 'mode': 420}, 'crates/latexide-core/src/services/recovery/ffi_runtime_tests.rs': {'sha256': '9a199bb837ecb7dc158268f119f2c896c5192e9d1c75d72e34d68afbc5528a63', 'bytes': 4267, 'mode': 420}, 'crates/latexide-core/src/services/recovery/runtime_delta.rs': {'sha256': 'f69383c812bde8f4c475d7476edbf0bf65133d7cdd8488fc1d1c6d98508fbbd2', 'bytes': 24112, 'mode': 420}, 'crates/latexide-core/src/services/recovery/review_followup_tests.rs': {'sha256': 'da03dfc7fc3ee756822fba929cef3da68f6f90c7e8138b9f48e3e6f5e0423f9b', 'bytes': 22944, 'mode': 420}, 'crates/latexide-ffi/src/runtime.rs': {'sha256': '9c25ae78282f1d837b1dc67fa2c78146ff2ac7d1ade7f995e2948748b09ddc10', 'bytes': 16698, 'mode': 420}, 'crates/latexide-core/src/services/recovery/pr68_runtime_tests.rs': {'sha256': 'bdce3dfa5fa70cdc87fea1f7a3feab4fe1490c7f04daa11f9e2193774f1c4b9c', 'bytes': 40761, 'mode': 420}}
 
 
 F05_ENV = ("P00_PR68_TASK_ROOT", "P00_PR68_ROOT", "P00_PR68_NONCE")

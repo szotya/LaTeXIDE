@@ -3,10 +3,11 @@
 //! Disk rows have revisionNone; matching clean open rows revisionSome/dirtyfalse;
 //! dirty host shadows revisionSome/dirtytrue. Physical data stays in P04 receipts.
 //! This synchronous producer is sequential local observation, not race isolation.
-use super::{Workspace, analysis_vfs::{
-    ObservationProducer, OverlayObservation, DiskBaseline,
+use super::Workspace;
+use crate::services::vfs::{
+    ObservationProducer, OverlayObservation,
     filesystem::{BoundedFilesystemProducer, HostOverlays, TraversalLimits},
-}};
+};
 use crate::{CoreError, Result, MAX_FILE_BYTES, contracts::{
     SnapshotFile, SnapshotLimits, WorkspaceSnapshot, vfs::VfsError,
 }};
@@ -64,12 +65,17 @@ impl HostOverlays for DirtyHost<'_> {
                 return Err(VfsError::Quota);
             }
         }
-        Ok(self.0.documents.values().filter(|d|eligible(&d.id) && d.text!=d.saved_text).map(|d|OverlayObservation {
-            path:d.id.clone(),revision:d.revision,utf8:d.text.as_bytes().to_vec(),
-            base:d.disk_identity.map(|(dev,ino)|DiskBaseline {
-                identity:format!("unix:{dev}:{ino}"),content_sha256:raw_digest(d.saved_text.as_bytes()),
-            }),
-        }).collect())
+        let capture=self.0.transaction_snapshot_with_limits(limits).map_err(|error|
+            if error.code=="snapshot_quota" {VfsError::Quota} else {VfsError::IdentityConflict})?;
+        self.0.documents.values().filter(|d|eligible(&d.id) && d.text!=d.saved_text).map(|d| {
+            // Use the same owner-qualified policy as observation/overlay. A late
+            // failed finalization must not promote mutable saved_text to ACK.
+            let base=self.0.save_baselines_for_capture(&capture,&d.id)
+                .map_err(|_|VfsError::IdentityConflict)?.qualified_vfs_baseline().cloned();
+            if base.is_none() {return Err(VfsError::IdentityConflict);}
+            Ok(OverlayObservation {path:d.id.clone(),revision:d.revision,
+                utf8:d.text.as_bytes().to_vec(),base})
+        }).collect()
     }
 }
 fn field(out: &mut Vec<u8>, bytes: &[u8]) {

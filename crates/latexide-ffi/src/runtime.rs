@@ -12,6 +12,18 @@ pub(crate) mod analysis_capture;
 #[path = "runtime_bibliography.rs"]
 pub(crate) mod bibliography;
 
+#[path = "runtime_outline.rs"]
+pub(crate) mod outline;
+
+#[path = "runtime_native_inputs.rs"]
+pub(crate) mod native_inputs;
+
+#[path = "runtime_command_observation.rs"]
+pub(crate) mod command_observation;
+
+#[path = "runtime_history_command.rs"]
+pub(crate) mod history_command;
+
 struct CompilerSettings {
     path: PathBuf,
     cache: PathBuf,
@@ -386,3 +398,7 @@ impl Runtime {
 #[cfg(all(test, target_os = "macos"))]
 #[path = "../../latexide-core/src/services/recovery/ffi_runtime_tests.rs"]
 mod recovery_tests;
+
+#[cfg(all(test, target_os = "macos"))]
+#[path = "runtime_main_admission_tests.rs"]
+mod main_admission_tests;

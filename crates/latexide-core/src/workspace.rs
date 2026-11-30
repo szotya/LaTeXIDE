@@ -14,10 +14,9 @@ use std::{
 static TEMP_ID: AtomicU64 = AtomicU64::new(1);
 #[path = "workspace_capture.rs"]
 mod capture;
+pub use self::capture::CapturedSaveBaselines;
 #[path = "workspace_analysis_capture.rs"]
 mod analysis;
-#[path = "services/vfs/mod.rs"]
-mod analysis_vfs;
 pub(crate) const HISTORY_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) const HISTORY_ENTRIES: usize = 256;
 
@@ -538,15 +537,37 @@ impl Workspace {
         Ok(snapshot)
     }
 
+    /// Failed history calls retain the previously acknowledged editor state.
+    /// An uncertain provider publication remains selected and blocked; restoring
+    /// caller memory here is deliberately not a durable rollback or a retry.
+    fn history_change<T>(&mut self, action: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.observe_capture_change(|workspace| {
+            let before = if workspace.recovery.is_some() {
+                Some(workspace.recovery_state(None))
+            } else {
+                None
+            };
+            let result = workspace.durable_change_inner(action);
+            if let Err(error) = &result {
+                if error.code == "recovery_commit_uncertain" {
+                    if let Some(before) = before {
+                        workspace.restore_state(before);
+                    }
+                }
+            }
+            result
+        })
+    }
+
     pub fn undo(&mut self) -> Result<DocumentSnapshot> {
-        self.durable_change(|w| w.undo_memory())
+        self.history_change(|w| w.undo_memory())
     }
     fn undo_memory(&mut self) -> Result<DocumentSnapshot> {
         self.replay_history_group(true)
     }
 
     pub fn redo(&mut self) -> Result<DocumentSnapshot> {
-        self.durable_change(|w| w.redo_memory())
+        self.history_change(|w| w.redo_memory())
     }
     fn redo_memory(&mut self) -> Result<DocumentSnapshot> {
         self.replay_history_group(false)
@@ -611,7 +632,13 @@ impl Workspace {
     }
 
     pub fn save_document(&mut self, id: &str, expected_revision: u64) -> Result<DocumentSnapshot> {
-        self.observe_capture_change(|workspace| workspace.save_document_inner(id, expected_revision))
+        let pending = self.prepare_save_ack(id, expected_revision);
+        let result = self.observe_capture_change(|workspace| workspace.save_document_inner(id, expected_revision));
+        if let (Some(pending), Ok(saved)) = (pending, &result) {
+            // Includes durable recovery finalization; an Err never publishes ACK.
+            self.confirm_save_ack(pending, saved);
+        }
+        result
     }
     fn save_document_inner(&mut self, id: &str, expected_revision: u64) -> Result<DocumentSnapshot> {
         if self.recovery.is_none() {

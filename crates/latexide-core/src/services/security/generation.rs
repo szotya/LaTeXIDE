@@ -68,6 +68,15 @@ fn input_path(text: &str) -> Result<&Path, GenerationError> {
     Ok(path)
 }
 impl HostInput {
+    /// Explicit unopened disk input: revision0 is an internal absence marker,
+    /// never an editor revision inferred from native metadata. Existing retained
+    /// disk/buffer constructors keep their positive-revision requirement.
+    pub fn unopened_disk(relative: &str, bytes: Vec<u8>) -> Result<Self, GenerationError> {
+        input_path(relative)?;
+        if bytes.len() > MAX_INPUT_BYTES { return Err(GenerationError::Quota); }
+        let digest = Digest::of(&bytes)?;
+        Ok(Self { relative: relative.into(), revision: 0, bytes, digest, disk_digest: digest })
+    }
     pub fn disk(relative: &str, revision: u64, bytes: Vec<u8>) -> Result<Self, GenerationError> {
         if bytes.len() > MAX_INPUT_BYTES {
             return Err(GenerationError::Quota);
@@ -266,8 +275,9 @@ pub struct CapturedInputs {
     #[cfg(target_os = "macos")]
     captured: Vec<capture_io::FileWitness>,
 }
-#[cfg(all(test, target_os = "macos"))]
-enum CapturePoint {
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapturePoint {
     AfterInput(usize),
     BeforePublish,
     AfterRenameBeforeSeal,
@@ -287,7 +297,6 @@ impl CapturedInputs {
                 expected,
                 directory,
                 cancel,
-                #[cfg(test)]
                 None,
             )
         }
@@ -296,6 +305,15 @@ impl CapturedInputs {
             let _ = (authority, expected, directory, cancel);
             Err(GenerationError::IsolationUnavailable)
         }
+    }
+    /// Reuses the existing trusted capture observation points. A callback does
+    /// not grant a different source, authority, skip or compiler permission.
+    #[cfg(target_os = "macos")]
+    pub fn capture_with_observer<A: HostInputAuthority>(authority: &A, expected: &InputBinding,
+        directory: &Path, cancel: &AtomicBool, observer: &mut dyn FnMut(CapturePoint))
+        -> Result<Self, GenerationError>
+    {
+        Self::capture_inner(authority, expected, directory, cancel, Some(observer))
     }
     pub fn input_root(&self) -> &Path {
         &self.layout.input
@@ -319,7 +337,7 @@ impl CapturedInputs {
         expected: &InputBinding,
         directory: &Path,
         cancel: &AtomicBool,
-        #[cfg(test)] mut hook: Option<&mut dyn FnMut(CapturePoint)>,
+        mut hook: Option<&mut dyn FnMut(CapturePoint)>,
     ) -> Result<Self, GenerationError> {
         check_cancel(cancel)?;
         let current = lease(authority, expected)?;
@@ -390,14 +408,10 @@ impl CapturedInputs {
                     }
                 })?;
             sources.push(source);
-            #[cfg(test)]
             if let Some(callback) = hook.as_mut() {
                 callback(CapturePoint::AfterInput(index));
             }
-            #[cfg(not(test))]
-            let _ = index;
         }
-        #[cfg(test)]
         if let Some(callback) = hook.as_mut() {
             callback(CapturePoint::BeforePublish);
         }
@@ -422,7 +436,6 @@ impl CapturedInputs {
             );
             GenerationError::Storage
         })?;
-        #[cfg(test)]
         if let Some(callback) = hook.as_mut() {
             callback(CapturePoint::AfterRenameBeforeSeal);
         }

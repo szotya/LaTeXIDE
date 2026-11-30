@@ -51,14 +51,16 @@ class Model:
         # Synthetic Cargo logs never consume the surrounding real TeX session.
         test.enterContext(patch.dict(os.environ,{k:v for k,v in os.environ.items()
             if k not in ('LATEXIDE_P18_PHASE2_ROOT','LATEXIDE_P18_PHASE3_ROOT',
-                         'LATEXIDE_P18_TEX_PREFIX','LATEXIDE_P18_TEX_RUN')},clear=True))
+                         'LATEXIDE_P18_TEX_PREFIX','LATEXIDE_P18_TEX_RUN',
+                         'LATEXIDE_P18_SOURCE_SHA256','LATEXIDE_P18_FIXTURE_NONCE',
+                         'LATEXIDE_P18_PROVISION_SHA256','LATEXIDE_P18_VERIFICATION_RUN_ID')},clear=True))
         self.a=adapter or module('p01_ci');self.v=verifier
         # Legacy inert fixtures have no F05 provider; dedicated controls below bind its real source contract.
         test.enterContext(patch.object(self.a,'F05_SOURCE_PINS',{}))
         if verifier:test.enterContext(patch.object(verifier.evidence.p01_ci,'F05_SOURCE_PINS',{}))
         base=fixture_parent()
         self.root=Path(tempfile.mkdtemp(prefix='synthetic-p01-',dir=base))
-        self.calls=[];self.mode=None;self.extra_ids=[];self.extra_ignored=[];self.env={};self.normal_envs=[]
+        self.calls=[];self.mode=None;self.extra_ids=[];self.extra_ignored=[];self.env={};self.normal_envs=[];self.p18_images={}
         self.all_ids=sorted([*self.a.EXCLUDED,'ordinary_contract'])
         self.run_id=secrets.token_hex(16)
         self.source_pins={}
@@ -86,8 +88,8 @@ class Model:
                 p=Path(path)
                 if p.resolve(strict=False).is_relative_to(self.root.resolve()):
                     if p.is_dir():return 0o700
-                    if p.name in ('COHORT','NAMESPACE.json') or p.name.endswith('.inventory.json'):return 0o600
-                    if p.resolve(strict=False)==self.binary.resolve():return 0o700
+                    if p.name in ('COHORT','NAMESPACE.json','RUN-IDENTITY.tsv') or p.name.endswith('.inventory.json'):return 0o600
+                    if p.resolve(strict=False) in {self.binary.resolve(),*(row['binary'].resolve() for row in self.p18_images.values())}:return 0o700
                 return actual_mode(p)
             test.enterContext(patch.object(self.a,'_mode',side_effect=model_mode))
             if verifier:test.enterContext(patch.object(verifier.evidence.p01_ci,'_mode',side_effect=model_mode))
@@ -133,6 +135,8 @@ class Model:
     def execute(self,name,argv,cwd,log,timeout,env=None):
         self.calls.append((name,list(argv),timeout))
         log=Path(log);log.parent.mkdir(parents=True,exist_ok=True)
+        role=next((key for key,row in self.p18_images.items() if row['binary'].resolve()==Path(argv[0]).resolve()),None)
+        child_pid=4000 if name=='rust-workspace' else 7000+(list(self.p18_images).index(role)+1 if role else 0)
         if name=='rust-workspace':
             artifact={'reason':'compiler-artifact','fixture_model':True,
               'target':{'name':'recovery_contract','src_path':str(self.root/'crates/latexide-core/tests/recovery_contract.rs')},
@@ -140,20 +144,34 @@ class Model:
             if self.mode=='cached':artifact['fresh']=True
             if self.mode=='fresh-bool-int':artifact['fresh']=0
             text='# SYNTHETIC PYTHON FIXTURE, NOT A RUST RUN\n'+json.dumps(artifact)+'\n'
-            if self.env:text+='Running tests/security_policy_contract.rs (synthetic-inert-image)\n'
             ids=[n for n in self.all_ids if n not in self.a.EXCLUDED]
+            text+='Running tests/recovery_contract.rs (synthetic-inert-image)\n'
             text+=''.join('test '+n+' ... ok\n' for n in ids)
-            if self.env:self.p18_outputs(self.env)  # Cargo captures successful test stdout.
             text+=f'test result: ok. {len(ids)} passed; 0 failed; 0 ignored; 0 measured; 4 filtered out;\n'
+            for image_role,row in self.p18_images.items():
+                spec=module('p18_ci').IMAGE_METHODS[image_role]
+                image={'reason':'compiler-artifact','fixture_model':True,
+                    'target':{'name':spec['target'],'src_path':str(self.root/spec['source'])},
+                    'profile':{'test':True},'fresh':False,'executable':str(row['binary'])}
+                text+=json.dumps(image)+'\n'
+                entry='unittests src/lib.rs' if image_role=='core-unit' else 'tests/security_policy_contract.rs'
+                text+=f'Running {entry} ({row["binary"]})\n'
+                text+=''.join('test '+n+' ... ok\n' for n in row['ids'])
+                text+=self.p18_outputs(self.env,image_role,row['binary'],6101+list(self.p18_images).index(image_role),child_pid)
+                text+=f'test result: ok. {len(row["ids"])} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n'
         elif name.startswith('normal-'):
-            ids=[n for n in self.all_ids+self.extra_ids if n not in self.a.EXCLUDED]
+            ids=(self.p18_images[role]['ids'] if role else [n for n in self.all_ids+self.extra_ids if n not in self.a.EXCLUDED])
             text='running '+str(len(ids))+' tests\n'+''.join('test '+n+' ... ok\n' for n in ids)
             if self.env:
-                self.normal_envs.append(dict(env));text+=self.p18_outputs(env)
-            text+=f'test result: ok. {len(ids)} passed; 0 failed; 0 ignored; 0 measured; 4 filtered out;\n'
+                self.normal_envs.append(dict(env))
+                if role:text+=self.p18_outputs(env,role,Path(argv[0]),child_pid,os.getpid())
+            filtered=0 if role else 4
+            text+=f'test result: ok. {len(ids)} passed; 0 failed; 0 ignored; 0 measured; {filtered} filtered out;\n'
         elif name.startswith('discovery'):
-            ids=(list(self.a.CHILDREN.values())+self.extra_ignored if '--ignored' in argv
-                 else self.all_ids+self.extra_ids)
+            if role:
+                ids=(self.p18_images[role]['ignored'] if '--ignored' in argv else self.p18_images[role]['ids'])
+            else:
+                ids=(list(self.a.CHILDREN.values())+self.extra_ignored if '--ignored' in argv else self.all_ids+self.extra_ids)
             if self.mode=='zero-discovery':ids=[]
             text=''.join(n+': test\n' for n in ids)
         elif name in ['parent-durable','parent-runtime']:
@@ -167,12 +185,14 @@ class Model:
         else:raise AssertionError('Unexpected model command: '+name)
         with log.open('x',encoding='utf-8',newline='\n') as f:f.write(text)
         row={'name':name,'command':list(argv),'status':'passed','exit_code':0,'timed_out':False,
-             'duration_ms':1,'log':{'kind':'command_log','path':str(log),'sha256':hashlib.sha256(log.read_bytes()).hexdigest()},
+             'duration_ms':1,'child_pid':child_pid,
+             'log':{'kind':'command_log','path':str(log),'sha256':hashlib.sha256(log.read_bytes()).hexdigest()},
              'fixture_execution_domain':'synthetic-Python-model'}
         if name=='rust-workspace':
             row['p18_environment']={key:self.env[key] for key in self.a.P18_ENV if key in self.env}
             self.record=row
         return row
+
 
     def ensure_record(self):
         if self.record is None:self.execute('rust-workspace',self.argv,self.root,self.log,10)
@@ -189,29 +209,45 @@ class Model:
         return proof
 
     def enable_p18(self):
-        # Inert tool bytes and PDF placeholders exercise bindings only.
+        # Distinct opaque images model the two real Cargo roles, not one recovery carrier.
+        gate=module('p18_ci')
         prefix=self.root/'toolkit/texlive';prefix.mkdir(parents=True)
         (prefix/'inert-tool').write_bytes(b'synthetic toolkit; never executed')
-        receipt={'schema':1,'prefix':str(prefix.resolve()),'toolchain':module('p18_ci').toolchain_state(prefix)}
+        receipt={'schema':1,'prefix':str(prefix.resolve()),'toolchain':gate.toolchain_state(prefix)}
         (prefix.parent/'provision.json').write_text(json.dumps(receipt))
         self.env={'LATEXIDE_P18_TEX_PREFIX':str(prefix),'LATEXIDE_P18_TEX_RUN':'cargo-model'}
         for phase in (2,3):
             root=self.root/f'cargo-phase{phase}';root.mkdir(mode=0o700)
             (root/'artifacts').mkdir(mode=0o700)
             self.env[f'LATEXIDE_P18_PHASE{phase}_ROOT']=str(root)
-        self.all_ids=sorted(self.all_ids+module('p18_ci').REQUIRED)
+        self.env=gate.cargo_environment(self.env,{'source_sha256':self.source_sha,
+            'verification_run_id':self.run_id,'tool':self.tool},self.argv)
+        for role,spec in gate.IMAGE_METHODS.items():
+            source=self.root/spec['source'];source.parent.mkdir(parents=True,exist_ok=True)
+            source.write_bytes(b'SYNTHETIC OPAQUE IMAGE SOURCE; NEVER COMPILED: '+role.encode())
+            binary=self.binary.with_name(spec['target']+'-a123bc')
+            binary.write_bytes(b'SYNTHETIC INERT IMAGE; NEVER EXECUTED: '+role.encode());binary.chmod(0o700)
+            ids=gate.CORE_REQUIRED if role=='core-unit' else gate.REQUIRED
+            self.p18_images[role]={'binary':binary,'ids':sorted(ids),'ignored':sorted(spec['methods'].values())}
 
-    def p18_outputs(self,env):
-        markers=''
+    def p18_outputs(self,env,role,binary,pid,parent):
+        gate=module('p18_ci');markers=''
         for phase in (2,3):
-            run=Path(env[f'LATEXIDE_P18_PHASE{phase}_ROOT'])/'artifacts'/env['LATEXIDE_P18_TEX_RUN']
-            run.mkdir(mode=0o700)  # real exclusive-create collision, no validator stub
-            for role in ('control','protected'):
-                output=run/(role if phase==2 else role+'-generation')/'output';output.mkdir(parents=True)
+            run=gate.fixture_run(env[f'LATEXIDE_P18_PHASE{phase}_ROOT'],env['LATEXIDE_P18_TEX_RUN'],role,phase)
+            run.mkdir(mode=0o700)  # exclusive real creation; old fixtures cannot satisfy a new run
+            fields=[gate.IDENTITY_SCHEMA,str(phase),role,gate.METHOD_ROLES[phase],gate.IMAGE_METHODS[role]['methods'][phase],
+                env['LATEXIDE_P18_SOURCE_SHA256'],env['LATEXIDE_P18_VERIFICATION_RUN_ID'],
+                env['LATEXIDE_P18_FIXTURE_NONCE'],env['LATEXIDE_P18_PROVISION_SHA256'],str(pid),str(parent),
+                str(binary.resolve()),str(run.resolve()),env['LATEXIDE_P18_TEX_RUN'],str(Path(env['LATEXIDE_P18_TEX_PREFIX']).resolve())]
+            body='\t'.join(fields)
+            identity=run/'RUN-IDENTITY.tsv';identity.write_bytes((body+'\n').encode());identity.chmod(0o600)
+            for output_role in ('control','protected'):
+                output=run/(output_role if phase==2 else output_role+'-generation')/'output';output.mkdir(parents=True)
                 (output/'main.pdf').write_bytes(b'SYNTHETIC INERT PDF BINDING; NOT RENDERED')
             if phase==3:(run/'generation-publication.receipt').write_text('synthetic generation binding')
-            markers+=f'P18_PHASE{phase}_TEX_ARTIFACTS={run}\n'
+            markers+=f'P18_PHASE{phase}_TEX_IDENTITY={body}\nP18_PHASE{phase}_TEX_ARTIFACTS={run.resolve()}\n'
         return markers
+
 
     def validate(self,proof=None,run_id=None):
         if proof is not None:self.proof.write_text(json.dumps(proof))
@@ -329,18 +365,22 @@ class P01NamespaceTests(unittest.TestCase):
     def test_inherited_cargo_scope_allows_captured_stdout_and_other_image_names(self):
         m=Model(self);m.enable_p18();m.ensure_record()
         raw=m.log.read_text()
-        raw='\n'.join(line for line in raw.splitlines() if not line.startswith('P18_PHASE'))+'\n'
+        context=m.a.prepare_record(m.record,m.argv,m.run_id,m.source_sha,m.tool);context['cwd']=str(m.root.resolve())
+        images,_,_=m.a.build_images(m.root,context,m.target)
+        missing='\n'.join(line for line in raw.splitlines() if not line.startswith('P18_PHASE'))+'\n'
+        with self.assertRaisesRegex(ValueError,'Missing/stale P18 invocation proof'):
+            m.a._p18_inherited(m.env,missing,images,context)
         for target in ('other-one','other-two'):
             raw+=f'Running tests/{target}.rs (inert-model-image)\ntest review_focus_r2 ... ok\n'
             raw+='test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n'
-        inherited=m.a._p18_inherited(m.env,raw)
+        inherited=m.a._p18_inherited(m.env,raw,images,context)
         self.assertEqual(inherited['environment'],m.env)
 
     def test_replay_uses_fresh_namespace_after_cargo_exclusive_create(self):
         m=Model(self);m.enable_p18();m.ensure_record()
         original={p:hashlib.sha256(p.read_bytes()).hexdigest() for p in m.root.glob('cargo-phase*/artifacts/**/*') if p.is_file()}
         p=m.capture();m.validate()
-        self.assertEqual(len(m.normal_envs),1)
+        self.assertEqual(len(m.normal_envs),3)
         for env in m.normal_envs:
             self.assertNotEqual(env['LATEXIDE_P18_TEX_RUN'],m.env['LATEXIDE_P18_TEX_RUN'])
             for phase in (2,3):
@@ -384,17 +424,17 @@ class P01NamespaceTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError,'source/binary/nonce/argv/proof'):m.validate(p)
 
     def test_missing_raw_phase_proof_fails_with_refreshed_log_hash(self):
-        m=Model(self);m.enable_p18();p=m.capture();row=p['normal'][0];log=Path(row['log']['path'])
+        m=Model(self);m.enable_p18();p=m.capture();row=p['normal'][1];log=Path(row['log']['path'])
         raw=log.read_text();log.write_text('\n'.join(line for line in raw.splitlines() if not line.startswith('P18_PHASE2_'))+'\n')
         row['log']['sha256']=hashlib.sha256(log.read_bytes()).hexdigest()
-        (Path(p['scratch'])/'normal-0.json').write_text(json.dumps(row))
+        (Path(p['scratch'])/'normal-1.json').write_text(json.dumps(row))
         with self.assertRaisesRegex(ValueError,'Missing/stale P18 invocation proof'):m.validate(p)
 
     def test_namespace_symlink_and_missing_pdf_proof_fail(self):
         for fault in ('symlink','missing-pdf','toolkit-change','missing-provision'):
             with self.subTest(fault=fault):
                 m=Model(self);m.enable_p18();p=m.capture()
-                phase=Path(p['normal'][0]['p18_namespace']['environment']['LATEXIDE_P18_PHASE2_ROOT'])
+                phase=Path(p['normal'][1]['p18_namespace']['environment']['LATEXIDE_P18_PHASE2_ROOT'])
                 if fault=='symlink':
                     retained=phase.with_name('phase2-retained');phase.rename(retained)
                     try:phase.symlink_to(retained,target_is_directory=True)
@@ -430,17 +470,17 @@ class P01NamespaceTests(unittest.TestCase):
         m=Model(self);m.enable_p18();p=m.capture();image=dict(p['images'][0])
         binary=m.binary.with_name('second-image');binary.write_bytes(b'other inert image');binary.chmod(0o700)
         image['binary']=m.a.binding(binary);command=m.a.normal_command(image,[])
-        ns=m.a._p18_namespace(Path(p['scratch']),'normal-1',image,p['context'],p['driver_nonce'],command,p['p18'],create=True)
+        ns=m.a._p18_namespace(Path(p['scratch']),'normal-3',image,p['context'],p['driver_nonce'],command,p['p18'],create=True)
         first=p['normal'][0]['p18_namespace']
         for key in ('LATEXIDE_P18_PHASE2_ROOT','LATEXIDE_P18_PHASE3_ROOT','LATEXIDE_P18_TEX_RUN'):
             self.assertNotEqual(first['environment'][key],ns['environment'][key])
         self.assertNotEqual(first['metadata']['inode'],ns['metadata']['inode'])
         with self.assertRaises(FileExistsError):
-            m.a._p18_namespace(Path(p['scratch']),'normal-1',image,p['context'],p['driver_nonce'],command,p['p18'],create=True)
+            m.a._p18_namespace(Path(p['scratch']),'normal-3',image,p['context'],p['driver_nonce'],command,p['p18'],create=True)
 
     def test_final_seal_detects_added_output_after_normal_observation(self):
         m=Model(self);m.enable_p18();p=m.capture()
-        output=p['normal_observations'][0]['p18_namespace']['outputs']['2']
+        output=p['normal_observations'][1]['p18_namespace']['outputs']['2']
         (Path(output['directories'][0]['path'])/'late-proof').write_bytes(b'late foreign evidence')
         with self.assertRaisesRegex(ValueError,'Late P18 output inventory changed'):m.a._normal_final(p)
 
@@ -537,7 +577,7 @@ class ScopedCIRegressionTests(unittest.TestCase):
             alias=base/'system-alias';alias.symlink_to(real,target_is_directory=True)
             self.enterContext(patch.dict(os.environ,{'P01_CI_TEST_FIXTURE':str(alias/'owner')}))
             m=Model(self);m.enable_p18();p=m.capture();m.validate()
-            self.assertEqual(len(p['normal']),1)
+            self.assertEqual(len(p['normal']),3)
 
     def test_CRLF_transcripts_keep_parent_paths_and_reject_child_success(self):
         m=Model(self);execute=m.execute
