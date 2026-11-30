@@ -295,6 +295,189 @@ def validate(root, record, p01_proof, parse_outcomes):
     require(expected==record['p00_main_admission'],'P00 retained qualification changed')
     return expected
 
+def _ci_output_binding(path):
+    """Cargo output role permits its own hardlink aliases; witness copies do not."""
+    path=Path(path);before=path.lstat()
+    require(stat.S_ISREG(before.st_mode) and not path.is_symlink(), 'P00 CI output file kind')
+    with path.open('rb') as f:
+        digest=hashlib.file_digest(f,'sha256').hexdigest();opened=os.fstat(f.fileno())
+    after=path.lstat()
+    fields=lambda s:(s.st_dev,s.st_ino,s.st_size,s.st_mode,s.st_uid,s.st_nlink)
+    require(fields(before)==fields(opened)==fields(after),'P00 CI output changed')
+    return {'path':str(path.resolve()),'sha256':digest,'bytes':after.st_size,
+            'mode':stat.S_IMODE(after.st_mode),'device':after.st_dev,'inode':after.st_ino,
+            'uid':after.st_uid,'links':after.st_nlink}
+
+def _ci_git_source(root, verify, expected_head):
+    """Bind physical checkout bytes to caller Git HEAD and declared checkout EOL."""
+    import subprocess
+    def git(*args):
+        return subprocess.check_output(['git','-C',str(root),*args],timeout=30)
+    require(re.fullmatch('[0-9a-f]{40}',expected_head) and
+            git('rev-parse','HEAD').decode().strip()==expected_head,'P00 CI caller HEAD')
+    subprocess.run(['git','-C',str(root),'diff','--cached','--exit-code','HEAD'],
+                   check=True,capture_output=True,timeout=30)
+    actual=verify.source_identity(root,lambda:verify.discover_sources(root));modes={};eol=[]
+    for row in actual['files']:
+        name=row['path'];blob=git('show','HEAD:'+name)
+        entry=git('ls-tree','-z','HEAD','--',name).split(b'\t',1)[0].split()
+        require(len(entry)==3 and entry[1]==b'blob' and entry[0] in (b'100644',b'100755'),
+                'P00 CI source must be a caller-pinned Git blob')
+        attr=git('check-attr','--cached','-z','eol','--',name).split(b'\0')
+        require(len(attr)==4 and attr[0].decode()==name and attr[1]==b'eol','P00 CI EOL attribute')
+        checkout=(blob.replace(b'\r\n',b'\n').replace(b'\n',b'\r\n') if attr[2]==b'crlf'
+                  else blob.replace(b'\r\n',b'\n') if attr[2]==b'lf' else blob)
+        observed=binding(root/name);raw=(root/name).read_bytes()
+        require(raw==blob or raw==checkout,'P00 CI worktree differs from pinned Git/EOL bytes')
+        expected=blob if raw==blob else checkout
+        require(observed['sha256']==row['sha256']==hashlib.sha256(expected).hexdigest()
+                and observed['bytes']==row['bytes']==len(expected)
+                and observed['mode']==(0o755 if entry[0]==b'100755' else 0o644),
+                'P00 CI source hash/length/mode')
+        modes[name]=observed['mode']
+        if raw!=blob:eol.append({'path':name,'attribute':attr[2].decode(),
+                                 'Git_blob_sha256':hashlib.sha256(blob).hexdigest(),
+                                 'checkout_sha256':observed['sha256']})
+    return actual,modes,eol
+
+def _ci_select_normal(records, artifacts, root, target, cargo_pid):
+    """Select actual non-test compiler invocations and fresh Cargo archives."""
+    result={}
+    for role,crate,relative,suffix in (
+            ('core','latexide_core','crates/latexide-core/src/lib.rs','.rlib'),
+            ('ffi','latexide_ffi','crates/latexide-ffi/src/lib.rs','.a')):
+        rows=[r for r in records if '--crate-name' in r['argv'] and
+              r['argv'][r['argv'].index('--crate-name')+1]==crate]
+        require(len(rows)==1,'P00 CI unique normal compiler record')
+        r=rows[0];a=r['argv']
+        test_cfg=any(x=='--cfg=test' or x=='--cfg' and i+1<len(a) and a[i+1]=='test'
+                     for i,x in enumerate(a))
+        require(r['exit_code']==0 and r['wait_reaped'] is True and
+                         '--test' not in a and not test_cfg and r['ppid']==cargo_pid and
+                         r['source_before']==r['source_after'] and
+                         str((root/relative).resolve()) in r['source_before'],
+                         'P00 CI real normal compiler/source/parent')
+        candidates=[a for a in artifacts if a['target']['name']==crate and
+                    a['profile'].get('test') is False and a.get('fresh') is False and
+                    Path(a['target']['src_path']).resolve()==root/relative]
+        require(len(candidates)==1,'P00 CI fresh actual normal artifact')
+        paths=[Path(p) for p in candidates[0]['filenames'] if p.endswith(suffix)]
+        require(len(paths)==1 and paths[0].is_absolute() and
+                paths[0].resolve().is_relative_to(target), 'P00 CI normal archive path')
+        result[role]={'record':r,'artifact':candidates[0],'archive':paths[0]}
+    return result
+
+def _ci_record_rustc(argv):
+    import subprocess,time,uuid
+    require(os.environ.get('GITHUB_ACTIONS')=='true' and len(argv)>1,'P00 CI wrapper caller')
+    directory=Path(os.environ['P00_CI_NORMAL_RECORDS']);private(directory,True)
+    tool=Path(argv[0]).resolve(strict=True)
+    require(str(tool)==os.environ['P00_CI_REAL_RUSTC'],'P00 CI actual rustc locator')
+    tool_before=binding(tool);source={}
+    for a in argv[1:]:
+        if a.endswith('.rs'):
+            p=Path(a);p=(p if p.is_absolute() else Path.cwd()/p).resolve()
+            if p.is_file():source[str(p)]=binding(p)
+    out=directory/uuid.uuid4().hex;out.mkdir(mode=0o700)
+    row={'argv':[str(tool),*argv[1:]],'cwd':str(Path.cwd()),'pid':os.getpid(),
+         'ppid':os.getppid(),'tool':tool_before,'source_before':source}
+    write(out/'STARTED.json',row);start=time.monotonic()
+    child=subprocess.Popen([str(tool),*argv[1:]],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+    stdout,stderr=child.communicate()
+    (out/'stdout.raw').write_bytes(stdout);(out/'stderr.raw').write_bytes(stderr)
+    require(binding(tool)==tool_before,'P00 CI compiler tool changed')
+    row.update(exit_code=child.returncode,wait_reaped=True,child_pid=child.pid,
+               seconds=time.monotonic()-start,source_after={p:binding(p) for p in source})
+    write(out/'terminal.json',row)
+    sys.stdout.buffer.write(stdout);sys.stdout.buffer.flush()
+    sys.stderr.buffer.write(stderr);sys.stderr.buffer.flush()
+    raise SystemExit(child.returncode)
+
+def _ci_prepare_normal(root, destination, github_env):
+    import importlib.util,subprocess,time,signal
+    require(sys.platform=='darwin' and os.environ.get('GITHUB_ACTIONS')=='true',
+            'P00 normal build is an explicit hosted macOS CI entry')
+    root=Path(root).resolve(strict=True);destination=Path(destination)
+    require(destination.is_absolute() and destination.parent.resolve(strict=True)==destination.parent
+            and not destination.exists(),'P00 CI fresh canonical destination')
+    require(not os.environ.get('RUSTC_WORKSPACE_WRAPPER') and not os.environ.get('RUSTC_WRAPPER')
+            and not os.environ.get('RUSTC_BOOTSTRAP'),'P00 CI unknown compiler wrapper/bootstrap')
+    require(Path(os.environ['GITHUB_WORKSPACE']).resolve()==root,'P00 CI caller workspace')
+    os.umask(0o077);destination.mkdir(mode=0o700);private(destination,True)
+    module=root/'integration/registry/verify.py'
+    spec=importlib.util.spec_from_file_location('p00_ci_verify',module)
+    verify=importlib.util.module_from_spec(spec);spec.loader.exec_module(verify)
+    expected_head=os.environ['GITHUB_SHA'];before,modes,eol=_ci_git_source(root,verify,expected_head)
+    tools={}
+    for name in ['cargo','rustc']:
+        value=subprocess.check_output(['rustup','which','--toolchain','1.99.1',name],text=True,timeout=30).strip()
+        tools[name]=Path(value).resolve(strict=True);binding(tools[name])
+    records=destination/'compiler';records.mkdir(mode=0o700);wrapper=destination/'rustc-wrapper'
+    wrapper.write_text('#!'+sys.executable+'\nimport runpy,sys\nsys.argv=['+repr(str(Path(__file__).resolve()))+
+                       ',"--record-normal-rustc",*sys.argv[1:]]\nrunpy.run_path('+repr(str(Path(__file__).resolve()))+
+                       ',run_name="__main__")\n');wrapper.chmod(0o700)
+    target=destination/'target';env=dict(os.environ);env.update(RUSTC_WRAPPER=str(wrapper),
+            RUSTC=str(tools['rustc']),P00_CI_REAL_RUSTC=str(tools['rustc']),P00_CI_NORMAL_RECORDS=str(records),
+            CARGO_BUILD_JOBS='1',CARGO_INCREMENTAL='0')
+    argv=[str(tools['cargo']),'build','-p','latexide-ffi','--locked','--jobs','1',
+          '--target-dir',str(target),'--message-format','json']
+    start=time.monotonic();child=subprocess.Popen(argv,cwd=root,env=env,stdout=subprocess.PIPE,
+                                                stderr=subprocess.PIPE,start_new_session=True)
+    try:stdout,stderr=child.communicate(timeout=300)
+    except subprocess.TimeoutExpired:
+        os.killpg(child.pid,signal.SIGTERM)
+        try:stdout,stderr=child.communicate(timeout=5)
+        except subprocess.TimeoutExpired:os.killpg(child.pid,signal.SIGKILL);stdout,stderr=child.communicate()
+        (destination/'Cargo.stdout').write_bytes(stdout);(destination/'Cargo.stderr').write_bytes(stderr)
+        write(destination/'Cargo-timeout.json',{'argv':argv,'pid':child.pid,'exit':child.returncode,
+                                              'wait_reaped':True,'timeout_seconds':300})
+        raise ValueError('P00 CI normal build timeout')
+    (destination/'Cargo.stdout').write_bytes(stdout);(destination/'Cargo.stderr').write_bytes(stderr)
+    write(destination/'Cargo-result.json',{'argv':argv,'pid':child.pid,'exit':child.returncode,
+              'wait_reaped':True,'seconds':time.monotonic()-start,'caller_HEAD':expected_head})
+    if child.returncode:
+        sys.stderr.buffer.write(stderr[-65536:]);raise ValueError('P00 CI normal Cargo failed')
+    after,after_modes,after_eol=_ci_git_source(root,verify,expected_head)
+    require(before==after and modes==after_modes and eol==after_eol,'P00 CI source changed during normal build')
+    artifacts=[]
+    for line in stdout.decode().splitlines():
+        value=json.loads(line)
+        if value.get('reason')=='compiler-artifact':artifacts.append(value)
+    terminal_files=list(records.glob('*/terminal.json'));rows=[read(p) for p in terminal_files]
+    require(len(terminal_files)==len(list(records.glob('*/STARTED.json'))),'P00 CI compiler wait/reap closure')
+    selected=_ci_select_normal(rows,artifacts,root,target,child.pid);archives={};compiler={}
+    for role,label in [('core','normal-Core.rlib'),('ffi','normal-FFI.a')]:
+        value=selected[role];original=_ci_output_binding(value['archive']);path=destination/label
+        shutil.copyfile(value['archive'],path);path.chmod(0o600);saved=binding(path)
+        require(saved['sha256']==original['sha256'] and saved['bytes']==original['bytes']
+                and _ci_output_binding(value['archive'])==original,'P00 CI normal archive copy binding')
+        with path.open('rb') as f:require(f.read(8)==b'!<arch>\n','P00 CI normal archive magic')
+        archives[role]=saved
+        matches=[p for p in terminal_files if read(p)==value['record']]
+        require(len(matches)==1,'P00 CI compiler record path');compiler[role]=binding(matches[0])
+    extern=[a[len('latexide_core='):] for a in selected['ffi']['record']['argv'] if a.startswith('latexide_core=')]
+    require(len(extern)==1,'P00 CI actual normal Core extern')
+    extern_path=Path(extern[0]);core_path=selected['core']['archive']
+    require(extern_path==core_path or extern_path.suffix=='.rmeta' and
+            extern_path.with_suffix('.rlib')==core_path,'P00 CI Core extern/archive identity')
+    external=_ci_output_binding(extern_path)
+    data={'schema':'p00-normal-ffi-witness-v1','source_root':str(root),'source_sha256':before['sha256'],
+          'source_files':before['files'],'source_modes':modes,'normal_Core':archives['core'],
+          'normal_FFI':archives['ffi'],'cargo_tool':binding(tools['cargo']),'compiler_records':compiler,
+          'Core_extern_compiled_path':str(extern_path),'Core_extern_binding':external,
+          'normal_cfg_test':False,'fresh_target':True,'cargo_exit':0,'caller_Git_HEAD':expected_head,
+          'checkout_EOL':eol,'normal_build_result':binding(destination/'Cargo-result.json')}
+    receipt=destination/'receipt.json';write(receipt,data);witness(root,receipt,before['sha256'])
+    with Path(github_env).open('a',encoding='utf-8') as f:f.write(WITNESS_ENV+'='+str(receipt)+'\n')
+    print(json.dumps({'status':'PASS_NORMAL_FFI_WITNESS','source_sha256':before['sha256'],
+                     'caller_HEAD':expected_head,'receipt_sha256':binding(receipt)['sha256']}))
+
 if __name__=='__main__':
-    require(len(sys.argv)>5 and sys.argv[1]=='--exec' and sys.argv[3]=='--','P00 explicit launcher argc')
-    launch_main(Path(sys.argv[2]),sys.argv[4:])
+    if sys.argv[1:2]==['--ci-normal-witness']:
+        require(len(sys.argv)==5,'P00 CI normal argc')
+        _ci_prepare_normal(Path(sys.argv[2]),Path(sys.argv[3]),Path(sys.argv[4]))
+    elif sys.argv[1:2]==['--record-normal-rustc']:
+        _ci_record_rustc(sys.argv[2:])
+    else:
+        require(len(sys.argv)>5 and sys.argv[1]=='--exec' and sys.argv[3]=='--','P00 explicit launcher argc')
+        launch_main(Path(sys.argv[2]),sys.argv[4:])

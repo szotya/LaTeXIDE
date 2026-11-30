@@ -151,4 +151,83 @@ class MainFixtureContracts(unittest.TestCase):
         self.assertEqual((proof.stat().st_dev,proof.stat().st_ino),identity)
         self.assertEqual(p00.binding(proof),admitted)
 
+class CINormalWitnessModels(unittest.TestCase):
+    """Inert CI protocol models; no Cargo, rustc, archive or Runtime is executed."""
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory(prefix='p00-ci-normal-model-');self.addCleanup(self.temp.cleanup)
+        self.root=Path(self.temp.name).resolve()
+
+    def test_ci_entry_refuses_nonhosted_before_any_process(self):
+        with mock.patch.dict(os.environ,{},clear=True),mock.patch.object(p00.sys,'platform','darwin'), \
+                mock.patch('subprocess.Popen') as launch:
+            with self.assertRaisesRegex(ValueError,'hosted macOS'):
+                p00._ci_prepare_normal(self.root,self.root/'output',self.root/'environment')
+        launch.assert_not_called()
+
+    def test_ci_source_is_bound_to_git_blob_and_declared_eol(self):
+        import hashlib,types
+        path=self.root/'sample.ps1';blob=b'first\nsecond\n';head='a'*40
+        def output(argv,**kw):
+            args=argv[3:]
+            if args==['rev-parse','HEAD']:return (head+'\n').encode()
+            if args==['show','HEAD:sample.ps1']:return blob
+            if args[:2]==['ls-tree','-z']:return b'100644 blob '+b'b'*40+b'\tsample.ps1\0'
+            if args[:3]==['check-attr','--cached','-z']:return b'sample.ps1\0eol\0crlf\0'
+            raise AssertionError(args)
+        def identity(root,discover):
+            raw=path.read_bytes();files=[{'path':'sample.ps1','sha256':hashlib.sha256(raw).hexdigest(),'bytes':len(raw)}]
+            return {'sha256':hashlib.sha256(p00.canonical(files)).hexdigest(),'files':files}
+        verify=types.SimpleNamespace(source_identity=identity,discover_sources=lambda r:['sample.ps1'])
+        real_binding=p00.binding
+        def model_binding(p):return {**real_binding(p),'mode':0o644}
+        with mock.patch('subprocess.check_output',side_effect=output), \
+                mock.patch('subprocess.run'),mock.patch.object(p00,'binding',side_effect=model_binding):
+            for raw,converted in [(blob,False),(blob.replace(b'\n',b'\r\n'),True)]:
+                path.write_bytes(raw);data,modes,eol=p00._ci_git_source(self.root,verify,head)
+                self.assertEqual(bool(eol),converted);self.assertEqual(modes,{'sample.ps1':0o644})
+                self.assertEqual(data['files'][0]['bytes'],len(raw))
+            path.write_bytes(b'other bytes\n')
+            with self.assertRaisesRegex(ValueError,'pinned Git/EOL'):p00._ci_git_source(self.root,verify,head)
+            path.write_bytes(blob)
+            with self.assertRaisesRegex(ValueError,'caller HEAD'):p00._ci_git_source(self.root,verify,'c'*40)
+
+    def model_compile(self):
+        target=self.root/'target';target.mkdir();records=[];artifacts=[]
+        for crate,relative,suffix in [('latexide_core','crates/latexide-core/src/lib.rs','.rlib'),
+                                      ('latexide_ffi','crates/latexide-ffi/src/lib.rs','.a')]:
+            source={str(self.root/relative):{'inert':'frozen-source'}}
+            records.append({'argv':['inert-rustc','--crate-name',crate],'exit_code':0,
+                            'wait_reaped':True,'ppid':733,'source_before':source,'source_after':dict(source)})
+            artifacts.append({'target':{'name':crate,'src_path':str(self.root/relative)},
+                              'profile':{'test':False},'fresh':False,'filenames':[str(target/(crate+suffix))]})
+        return target,records,artifacts
+
+    def test_ci_normal_selection_requires_non_test_actual_source_and_parent(self):
+        import copy
+        target,records,artifacts=self.model_compile()
+        self.assertEqual(set(p00._ci_select_normal(records,artifacts,self.root,target,733)),{'core','ffi'})
+        for kind in ['test','cfg-test','parent','source','duplicate']:
+            bad=copy.deepcopy(records)
+            if kind=='test':bad[0]['argv'].append('--test')
+            elif kind=='cfg-test':bad[0]['argv'].extend(['--cfg','test'])
+            elif kind=='parent':bad[0]['ppid']=734
+            elif kind=='source':bad[0]['source_after']={}
+            else:bad.append(copy.deepcopy(bad[0]))
+            with self.subTest(kind=kind),self.assertRaises(ValueError):
+                p00._ci_select_normal(bad,artifacts,self.root,target,733)
+
+    def test_ci_artifact_selection_rejects_stale_foreign_and_wrong_role(self):
+        import copy
+        target,records,artifacts=self.model_compile()
+        for kind in ['test','fresh','source','outside','missing']:
+            bad=copy.deepcopy(artifacts)
+            if kind=='test':bad[0]['profile']['test']=True
+            elif kind=='fresh':bad[0]['fresh']=True
+            elif kind=='source':bad[0]['target']['src_path']=str(self.root/'foreign.rs')
+            elif kind=='outside':bad[0]['filenames']=[str(self.root/'foreign.rlib')]
+            else:bad[0]['filenames']=[]
+            with self.subTest(kind=kind),self.assertRaises(ValueError):
+                p00._ci_select_normal(records,bad,self.root,target,733)
+
+
 if __name__=='__main__':unittest.main()

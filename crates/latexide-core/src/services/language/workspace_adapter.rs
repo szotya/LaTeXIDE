@@ -131,4 +131,3 @@ impl<F: Fn(Checkpoint) -> CallContext> AnalysisHost for RetainedWorkspaceAnalysi
         self.workspace.revalidate_transaction_snapshot(expected).is_ok()
     }
 }
-

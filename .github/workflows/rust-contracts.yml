@@ -50,6 +50,7 @@ jobs:
           (root / 'artifacts').mkdir(mode=0o700)
           phase2 = Path(os.environ['LATEXIDE_P18_PHASE2_ROOT'])
           phase2.mkdir(mode=0o700, exist_ok=False)
+          (phase2 / 'fixtures').mkdir(mode=0o700)
           (phase2 / 'artifacts').mkdir(mode=0o700)
           # Diagnose the same Darwin primitive on fresh synthetic nodes only.
           # These observations do not replace any Rust assertion or gate.
@@ -79,6 +80,12 @@ jobs:
               finally:
                   os.close(fd)
           PY
+      - name: Bind fresh normal Core and FFI for Main6
+        if: runner.os == 'macOS'
+        timeout-minutes: 8
+        shell: bash
+        run: |
+          python integration/registry/p00_main_fixture.py --ci-normal-witness "$GITHUB_WORKSPACE" "$RUNNER_TEMP/latexide-p00-normal" "$GITHUB_ENV"
       - name: Verify selected common and provider profile
         env:
           LATEXIDE_P18_PHASE3_ROOT: ${{ runner.temp }}/latexide-p18-standalone
