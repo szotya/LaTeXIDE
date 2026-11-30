@@ -212,7 +212,7 @@ mod publication_review_tests {
     }
     fn snapshot(text: &str) -> WorkspaceSnapshot {
         WorkspaceSnapshot {id:"review-owned-capture".into(),epoch:1,files:vec![SnapshotFile {
-            path:"main.tex".into(),revision:Some(0),utf8:text.as_bytes().to_vec(),dirty:false,
+            path:"main.tex".into(),revision:Some(1),utf8:text.as_bytes().to_vec(),dirty:false,
             content_sha256:logical_sha256(text.as_bytes()),
         }]}
     }
