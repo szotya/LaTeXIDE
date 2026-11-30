@@ -38,6 +38,7 @@
         "crates/latexide-contracts/",
         "integration/registry/",
         "tests/contracts/",
+        "crates/latexide-core/tests/publication_review_contract.rs",
         "docs/development/contracts/",
         "integration/requests/P00.json",
         "docs/development/results/P00.md"

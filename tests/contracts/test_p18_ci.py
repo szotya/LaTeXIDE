@@ -129,6 +129,47 @@ class P18CIContract(unittest.TestCase):
             swapped=raw.replace(rows[0]['run_path'],rows[2]['run_path'])
             with self.assertRaises(ValueError):gate.validate_fixture_runs(root,env,swapped,CORE_IDS+IDS,images,cargo_parent=4000,binder=bind)
 
+    def test_canonical_target_containment_accepts_external_storage_but_not_foreign_images(self):
+        gate = self.gate()
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            root = base / 'checkout'
+            root.mkdir()
+            target = base / 'own-external-target'
+            target.mkdir()
+            spec = gate.IMAGE_METHODS['core-unit']
+            source = root / spec['source']
+            source.parent.mkdir(parents=True)
+            source.write_bytes(b'OPAQUE SOURCE; NOT COMPILED')
+            binary = target / 'latexide_core-inert'
+            binary.write_bytes(b'OPAQUE IMAGE; NEVER EXECUTED')
+            binary.chmod(0o700)
+            original_resolve = Path.resolve
+            def resolve(path, *args, **kwargs):
+                # Portable canonical-path model; no Windows junction privilege
+                # or native acceptance is implied by this synthetic reader test.
+                if path == root / 'target':
+                    return target
+                return original_resolve(path, *args, **kwargs)
+            def bind(path):
+                value = gate.file_binding(path)
+                if os.name == 'nt':
+                    value['mode'] = 0o700
+                return value
+            image = {'target': spec['target'], 'src_path': str(source),
+                     'fresh': False, 'binary': bind(binary)}
+            with patch.object(Path, 'resolve', resolve):
+                self.assertEqual(gate.image_roles(root, [image], binder=bind), {'core-unit': image})
+                foreign = base / 'foreign-image'
+                foreign.write_bytes(b'UNADMITTED INERT IMAGE')
+                foreign.chmod(0o700)
+                with self.assertRaisesRegex(ValueError, 'image binding changed'):
+                    gate.image_roles(root, [{**image, 'binary': bind(foreign)}], binder=bind)
+                with self.assertRaisesRegex(ValueError, 'image binding changed'):
+                    gate.image_roles(root, [{**image, 'binary': {**image['binary'], 'sha256': '0' * 64}}], binder=bind)
+                with self.assertRaisesRegex(ValueError, 'wrong/duplicate/stale'):
+                    gate.image_roles(root, [{**image, 'fresh': True}], binder=bind)
+
     def test_source_image_method_parent_nonce_and_provision_cannot_be_substituted(self):
         gate=self.gate()
         changes={'source_sha256':'c'*64,'verification_run_id':'c'*32,'fixture_nonce':'c'*64,

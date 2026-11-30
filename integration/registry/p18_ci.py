@@ -103,7 +103,7 @@ def image_roles(root, images, binder=file_binding):
                 and image["fresh"] is False, "P18 wrong/duplicate/stale source image role")
         actual = binder(image["binary"]["path"])
         require(actual == image["binary"] and actual["mode"] & 0o111
-                and Path(actual["path"]).is_relative_to(root / "target"), "P18 image binding changed")
+                and Path(actual["path"]).is_relative_to((root / "target").resolve(strict=True)), "P18 image binding changed")
         result[role] = image
     require(len({(x["binary"]["device"], x["binary"]["inode"]) for x in result.values()}) == len(result),
             "P18 image roles reused one physical image")
