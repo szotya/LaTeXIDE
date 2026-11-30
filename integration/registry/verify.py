@@ -34,6 +34,9 @@ _p01 = importlib.util.spec_from_file_location("latexide_p01_ci", Path(__file__).
 p01_ci = importlib.util.module_from_spec(_p01)
 _p01.loader.exec_module(p01_ci)
 p02_ci = p01_ci._p02_module()
+_p00_spec = importlib.util.spec_from_file_location("latexide_p00_main_fixture", Path(__file__).with_name("p00_main_fixture.py"))
+p00_main = importlib.util.module_from_spec(_p00_spec)
+_p00_spec.loader.exec_module(p00_main)
 
 
 def digest(path):
@@ -43,10 +46,21 @@ def digest(path):
 def execute_step(name, argv, cwd, log, timeout, env=None):
     if not argv or not math.isfinite(timeout) or timeout <= 0: raise ValueError("Explicit argv and finite positive timeout required")
     log = Path(log); log.parent.mkdir(parents=True, exist_ok=True)
-    started = time.monotonic(); timed_out = False; reason = None; code = None; child_pid = None
+    selected_env = dict(os.environ) if env is None else dict(env)
+    for key in p00_main.ENV: selected_env.pop(key, None)
+    p00_process = None; launch_argv = argv
+    started = time.monotonic(); preparation_ms = None
+    timed_out = False; reason = None; code = None; child_pid = None
     with log.open("wb") as output:
         try:
-            child = subprocess.Popen(argv, cwd=cwd, stdout=output, stderr=subprocess.STDOUT, env=env,
+            p00_process = p00_main.prepare_launch(name, argv, cwd, log, selected_env)
+            launch_argv = p00_process["launcher"] if p00_process else argv
+            # Preserve the original process-wait interval. Admission is retained
+            # separately; it must not consume the child's unchanged finite wait.
+            admitted = time.monotonic()
+            preparation_ms = round((admitted - started) * 1000)
+            started = admitted
+            child = subprocess.Popen(launch_argv, cwd=cwd, stdout=output, stderr=subprocess.STDOUT, env=selected_env,
                                      start_new_session=os.name != "nt")
             child_pid = child.pid
             try:
@@ -61,13 +75,24 @@ def execute_step(name, argv, cwd, log, timeout, env=None):
                     try: os.killpg(child.pid, signal.SIGKILL)
                     except ProcessLookupError: pass
                 code = child.wait(timeout=5)
-        except OSError as error:
+        except (OSError, ValueError) as error:
             reason = str(error)
+            if preparation_ms is None:
+                preparation_ms = round((time.monotonic() - started) * 1000)
     status = "timed_out" if timed_out else "unrun" if reason else "passed" if code == 0 else "failed"
-    return {"name": name, "command": list(argv), "status": status, "exit_code": code,
-            "timed_out": timed_out, "duration_ms": round((time.monotonic() - started) * 1000),
-            "reason": reason, "child_pid": child_pid, "artifact_sha256": None,
-            "log": {"kind": "command_log", "path": str(log), "sha256": digest(log)}}
+    if p00_process and status == "passed":
+        try: p00_process = p00_main.process_observation(p00_process, child_pid, argv)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            status = "failed"; reason = str(error)
+    result = {"name": name, "command": list(argv), "status": status, "exit_code": code,
+              "timed_out": timed_out, "duration_ms": round((time.monotonic() - started) * 1000),
+              "launch_preparation_ms": preparation_ms,
+              "reason": reason, "child_pid": child_pid, "artifact_sha256": None,
+              "log": {"kind": "command_log", "path": str(log), "sha256": digest(log)}}
+    if p00_process:
+        result.update(launcher_command=list(launch_argv), p00_process=p00_process,
+                      execution_variant="explicit Python bootstrap -> unchanged requested exec argv")
+    return result
 
 
 def source_identity(root, paths):
@@ -128,7 +153,7 @@ def run_checks(root, source_paths, steps, log_dir, timeout, artifact_roots=()):
     # Only trusted caller-selected generated output roots may live outside the
     # source checkout (e.g. an external build cache). Resolve the allowlist once.
     allowed_roots = [root, *(Path(p).resolve() for p in artifact_roots)]
-    before = source_identity(root, source_paths); records = []; source_hashes = {p["path"]: p["sha256"] for p in before["files"]}
+    before = source_identity(root, source_paths); records = []; p18_cargo_environment = None; source_hashes = {p["path"]: p["sha256"] for p in before["files"]}
     for sequence, step in enumerate(steps, 1):
         run_id = uuid.uuid4().hex; known = {r["name"]: r for r in records}
         blocked = any(known.get(name, {}).get("status") != "passed" for name in step.get("depends_on", []))
@@ -153,16 +178,24 @@ def run_checks(root, source_paths, steps, log_dir, timeout, artifact_roots=()):
                 if value is None: env.pop(name, None)
                 else: env[name] = value
             env["P00_VERIFICATION_RUN_ID"] = run_id
+            if step["name"] == "p18-compiler-pdfs" and p18_cargo_environment is not None:
+                env.update(p18_cargo_environment)
             p01_tool = None
             p01_tool_error = None
             f05_namespace = None
             p02_namespace = None
+            p00_context = None
             if step.get("p01_cohort") or step.get("summary_format") == "rust":
                 executable = shutil.which(step["argv"][0], path=env.get("PATH"))
                 try:
                     if executable is None:
                         raise ValueError("Missing P01 parent build tool")
                     p01_tool = p01_ci.binding(Path(executable).resolve(strict=True))
+                    if step["name"] == "rust-workspace":
+                        env.pop("LATEXIDE_P18_CARGO_PID", None)
+                        env.update(p01_ci.p18_cargo_environment(env,
+                            {"verification_run_id": run_id, "source_sha256": before["sha256"], "tool": p01_tool},
+                            step["argv"]))
                     if step.get("p01_cohort"):
                         f05_namespace = p01_ci.f05_create(root,
                             Path(log_dir) / ("f05-cargo-" + run_id), "cargo",
@@ -172,10 +205,14 @@ def run_checks(root, source_paths, steps, log_dir, timeout, artifact_roots=()):
                         p02_namespace = p02_ci.create(root, Path(log_dir) / ("p02-cargo-" + run_id), "cargo",
                             {"verification_run_id": run_id, "source_sha256": before["sha256"], "tool": p01_tool},
                             step["argv"], {"kind": "workspace-cargo", "cwd": str(root.resolve()), "command": step["argv"]})
+                    if step.get("p00_main_cohort"):
+                        p00_context = p00_main.create_context(root, Path(log_dir) / ("p00-main-" + run_id),
+                            run_id, before["sha256"], step["argv"], env)
+                        env[p00_main.CONTEXT_ENV] = p00_context["path"]
                 except (OSError, ValueError) as error:
                     p01_tool_error = str(error)
             if p01_tool_error:
-                record = {"name": step["name"], "command": step["argv"], "status": "unrun",
+                record = {"name": step["name"], "command": step["argv"], "status": "failed" if step.get("p00_main_cohort") else "unrun",
                           "exit_code": None, "timed_out": False, "reason": p01_tool_error,
                           "artifact_sha256": None}
             else:
@@ -187,12 +224,19 @@ def run_checks(root, source_paths, steps, log_dir, timeout, artifact_roots=()):
                     env.update(p02_namespace["environment"])
                 p01_p18_environment = {key: env[key] for key in p01_ci.P18_ENV if key in env}
                 record = execute_step(step["name"], step["argv"], root, Path(log_dir) / f"{sequence:02}-{step['name']}.log", timeout, env=env)
+                if p00_context is not None:
+                    record["p00_context"] = p00_context
                 if step.get("summary_format") == "rust":
                     record["rust_build_tool"] = p01_tool
                 if step.get("p01_cohort"):
                     record["p18_environment"] = p01_p18_environment
             if record["status"] == "passed":
                 try:
+                    if step["name"] == "rust-workspace" and any(key in env for key in p01_ci.P18_ENV):
+                        p18_cargo_environment = {key: env[key] for key in p01_ci.P18_ENV}
+                        if type(record.get("child_pid")) is not int or record["child_pid"] <= 0:
+                            raise ValueError("P18 actual Cargo parent PID missing")
+                        p18_cargo_environment["LATEXIDE_P18_CARGO_PID"] = str(record["child_pid"])
                     if f05_namespace is not None:
                         record["f05_namespace"] = p01_ci.f05_observe(root, f05_namespace,
                             p01_ci.text(record["log"]["path"], 16 * 1024 * 1024), Path(log_dir) / ("f05-cargo-" + run_id),
@@ -208,6 +252,11 @@ def run_checks(root, source_paths, steps, log_dir, timeout, artifact_roots=()):
                             run_id, before["sha256"], root / "target", root / step["p02_cohort"]["proof"], p01_tool,
                             execute=execute_step, env=env,
                             p01_proof=root / step["p01_cohort"]["proof"] if step.get("p01_cohort") else None)
+                    if p00_context is not None:
+                        record["p00_main_admission"] = p00_main.qualify(root, record,
+                            root / step["p01_cohort"]["proof"], p00_context,
+                            p01_ci.libtest_observation, p01_ci.parse_discovery)
+                        p00_main.write(root / step["p00_main_cohort"]["proof"], record["p00_main_admission"])
                     artifacts = capture_artifacts(root, step, run_id, allowed_roots)
                     if artifacts:
                         record["artifacts"] = artifacts; record["artifact_status"] = "current"
@@ -406,6 +455,13 @@ def build_steps(root, args, platform, machine):
         if not any(item["path"] == ref(rust_log) for item in artifacts):
             artifacts.append({"path": ref(rust_log), "kind": "p02_rust_build_log"})
             rust_step["required_artifact_kinds"].append("p02_rust_build_log")
+    if supported and args.profile in {"shared", "integrated"} and p00_main.catalog(root) is not None:
+        rust_step = next(step for step in steps if step["name"] == rust)
+        if "p01_cohort" not in rust_step: raise ValueError("P00 current compiled-image qualification requires P01 admission")
+        proof = run_dir / "p00-main-admission.json"
+        rust_step["p00_main_cohort"] = {"proof": ref(proof)}
+        rust_step["artifact_paths"].append({"path": ref(proof), "kind": "p00_main_admission_proof"})
+        rust_step["required_artifact_kinds"].append("p00_main_admission_proof")
     if integrated and supported:
         runtime_index = run_dir / "runtime-artifacts.json"; native_index = run_dir / "native-artifacts.json"
         runtime_args = (["--cargo-executable", args.cargo_executable] if args.cargo_executable else []) + offline
@@ -540,6 +596,10 @@ def finalize_report(root, report, steps, artifact_roots=()):
     """Derive progress from freshly checked bytes, then guard late input changes."""
     try:
         current = source_identity(root, lambda: discover_sources(root))
+        for step, record in zip(steps, report["checks"]):
+            if step.get("p00_main_cohort") and record.get("status") == "passed":
+                p00_main.validate(root, record, Path(root) / step["p01_cohort"]["proof"],
+                                  p01_ci.libtest_observation, p01_ci.parse_discovery)
         validation = evidence.revalidate_report(root, report, current, steps, artifact_roots)
         report["evidence_validation"] = validation
         report["capability_inventory"] = readiness.capability_inventory(root)
@@ -554,7 +614,10 @@ def finalize_report(root, report, steps, artifact_roots=()):
     except (OSError, ValueError): after = None
     if report["status"] == "passed" and after == report.get("source_sha256"):
         # Inventory construction is read-only but may overlap another build.
-        validation = evidence.revalidate_report(root, report, source_identity(root, lambda: discover_sources(root)), steps, artifact_roots)
+        try:
+            validation = evidence.revalidate_report(root, report, source_identity(root, lambda: discover_sources(root)), steps, artifact_roots)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+            validation = {"schema": 1, "status": "stale_artifact", "reason": str(error)}
         report["evidence_validation"] = validation
         if validation["status"] != "current":
             report["status"] = "failed"
@@ -577,6 +640,22 @@ def finalize_report(root, report, steps, artifact_roots=()):
         for row in progress.get("requirements", {}).values():
             for criterion in row["criteria"]:
                 if criterion["status"] == "passed": criterion["status"] = "stale_source"
+    if report["status"] == "passed":
+        # Rebind nested P00 launch/spec/context/witness inputs after the last
+        # source check, not only before potentially long readiness inventories.
+        try:
+            for step, record in zip(steps, report["checks"]):
+                if step.get("p00_main_cohort") and record.get("status") == "passed":
+                    p00_main.validate(root, record, Path(root) / step["p01_cohort"]["proof"],
+                                      p01_ci.libtest_observation, p01_ci.parse_discovery)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+            report["status"] = "failed"
+            report["evidence_validation"] = {"schema": 1, "status": "stale_artifact", "reason": str(error)}
+            progress = report.get("p00_readiness", {})
+            progress["evidence_status"] = "stale_artifact"; progress["independent_status"] = "partial"
+            for row in progress.get("requirements", {}).values():
+                for criterion in row["criteria"]:
+                    if criterion["status"] == "passed": criterion["status"] = "stale_artifact"
     if report["status"] != "passed":
         for requirement in report.get("requirements", {}).values():
             if requirement["current_verification"]["checks"]:

@@ -122,6 +122,10 @@
     },
     {
       "package_id": "P00",
+      "path": "crates/latexide-core/tests/publication_review_contract.rs"
+    },
+    {
+      "package_id": "P00",
       "path": "crates/latexide-ffi/Cargo.toml"
     },
     {

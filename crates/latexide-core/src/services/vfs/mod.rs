@@ -11,6 +11,7 @@
 
 mod digest;
 pub mod filesystem;
+pub mod native_filesystem;
 mod invalidation;
 pub use invalidation::{Invalidation, InvalidationBatch, MAX_PENDING_INVALIDATIONS};
 

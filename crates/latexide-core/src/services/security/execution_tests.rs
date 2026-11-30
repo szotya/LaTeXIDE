@@ -1,5 +1,6 @@
 //! Phase2 tests use real processes and private fixtures; the app is not wired.
 use super::*;
+use std::path::Path;
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
@@ -360,8 +361,14 @@ fn compiler_adapter_enforces_boundary_and_environment_in_exec_descendant() {
         // Removing env_clear from the real adapter must then fail this test.
         let temp = std::env::temp_dir();
         let mut child = Command::new(std::env::current_exe().unwrap());
+        let (_, test_module) = module_path!()
+            .split_once("::")
+            .expect("execution test is nested below the libtest crate root");
+        let test_id = format!(
+            "{test_module}::compiler_adapter_enforces_boundary_and_environment_in_exec_descendant"
+        );
         child.env_clear().env("TMPDIR",temp).env("P18_SYNTHETIC_SECRET","OWN_P18_TEST_ONLY")
-            .args(["--exact","security_service::execution::tests::compiler_adapter_enforces_boundary_and_environment_in_exec_descendant","--nocapture"]);
+            .args(["--exact", test_id.as_str(), "--nocapture"]);
         let output = child.output().unwrap();
         assert!(
             descendant_case_succeeded(&output),
@@ -734,6 +741,53 @@ fn run_positive_control(mut command: std::process::Command, output: &std::path::
     }
 }
 
+// Exact per-image/method fixture contract; no fallback or random path suffix.
+fn p18_isolated_tex_run(phase: &Path, phase_number: u8, method_role: &str, leaf: &str) -> PathBuf {
+    let (crate_name, test_module) = module_path!().split_once("::").expect("nested P18 test module");
+    let image_role = match crate_name {
+        "latexide_core" => "core-unit",
+        "security_policy_contract" => "security-policy",
+        _ => panic!("unregistered P18 actual image"),
+    };
+    let namespace = if image_role == "core-unit" { "services::security" } else { "security_service" };
+    let (expected_module, expected_leaf) = match (phase_number, method_role) {
+        (2, "execution") => (format!("{namespace}::execution::tests"), "compiler_adapter_real_tex_offline"),
+        (3, "generation") => (format!("{namespace}::generation::tex_tests"), "generation_real_tex_offline"),
+        _ => panic!("unregistered P18 method role"),
+    };
+    assert_eq!(test_module, expected_module);
+    assert_eq!(leaf, expected_leaf);
+    let label = std::env::var("LATEXIDE_P18_TEX_RUN").expect("P18 caller run label");
+    assert!(!label.is_empty() && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
+    let source = std::env::var("LATEXIDE_P18_SOURCE_SHA256").expect("P18 caller source");
+    let verification = std::env::var("LATEXIDE_P18_VERIFICATION_RUN_ID").expect("P18 caller verification nonce");
+    let nonce = std::env::var("LATEXIDE_P18_FIXTURE_NONCE").expect("P18 caller fixture nonce");
+    let provision = std::env::var("LATEXIDE_P18_PROVISION_SHA256").expect("P18 caller provision");
+    for (value, length) in [(&source, 64), (&verification, 32), (&nonce, 64), (&provision, 64)] {
+        assert_eq!(value.len(), length);
+        assert!(value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+    }
+    let prefix = PathBuf::from(std::env::var_os("LATEXIDE_P18_TEX_PREFIX").expect("P18 own prefix")).canonicalize().unwrap();
+    let binary = std::env::current_exe().unwrap().canonicalize().unwrap();
+    unsafe extern "C" { fn getppid() -> i32; }
+    let parent = unsafe { getppid() };
+    assert!(parent > 0);
+    let run = phase.join("artifacts").join(format!("{label}-{image_role}-{method_role}"));
+    fs::create_dir(&run).unwrap();
+    fs::set_permissions(&run, fs::Permissions::from_mode(0o700)).unwrap();
+    let fields = ["p18-per-image-method-v1".to_owned(), phase_number.to_string(), image_role.to_owned(),
+        method_role.to_owned(), format!("{test_module}::{leaf}"), source, verification, nonce, provision,
+        std::process::id().to_string(), parent.to_string(), binary.to_str().unwrap().to_owned(),
+        run.to_str().unwrap().to_owned(), label, prefix.to_str().unwrap().to_owned()];
+    assert!(fields.iter().all(|value| !value.chars().any(char::is_control)));
+    let identity = fields.join("\t");
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(run.join("RUN-IDENTITY.tsv")).unwrap();
+    std::io::Write::write_all(&mut file, (identity.clone() + "\n").as_bytes()).unwrap();
+    fs::set_permissions(run.join("RUN-IDENTITY.tsv"), fs::Permissions::from_mode(0o600)).unwrap();
+    println!("\nP18_PHASE{phase_number}_TEX_IDENTITY={identity}");
+    run
+}
+
 #[test]
 #[ignore = "opt-in: existing TeX Live only; preserves phase2 compiler/PDF evidence"]
 fn compiler_adapter_real_tex_offline() {
@@ -747,11 +801,7 @@ fn compiler_adapter_real_tex_offline() {
     )
     .canonicalize()
     .unwrap();
-    let label = std::env::var("LATEXIDE_P18_TEX_RUN").unwrap();
-    assert!(!label.is_empty() && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
-    let run = phase.join("artifacts").join(label);
-    fs::create_dir(&run).unwrap();
-    fs::set_permissions(&run, fs::Permissions::from_mode(0o700)).unwrap();
+    let run = p18_isolated_tex_run(&phase, 2, "execution", "compiler_adapter_real_tex_offline");
     let project = run.join("Árvíztűrő projekt");
     fs::create_dir(&project).unwrap();
     fs::set_permissions(&project, fs::Permissions::from_mode(0o700)).unwrap();

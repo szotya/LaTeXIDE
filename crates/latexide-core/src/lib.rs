@@ -6,6 +6,11 @@ pub use latexide_contracts as contracts;
 pub mod services {
     pub mod bibliography;
     pub mod transactions;
+    pub mod vfs;
+    pub mod security;
+    pub mod language;
+    pub mod navigation;
+    pub mod workspace_settings;
 }
 
 mod document;
@@ -23,7 +28,7 @@ mod tex_scan;
 
 pub use document::{DocumentInfo, DocumentSnapshot, LineEnding, Position, TextEdit};
 use serde::{Deserialize, Serialize};
-pub use workspace::{FileEntry, Workspace};
+pub use workspace::{CapturedSaveBaselines, FileEntry, Workspace};
 
 pub const MAX_FILE_BYTES: usize = 1024 * 1024;
 pub const MAX_OPEN_DOCUMENTS: usize = 10;

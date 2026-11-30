@@ -16,6 +16,7 @@
     "integration/registry/probes.py",
     "integration/registry/ci_gate.py",
     "tests/contracts/main.swift",
+    "crates/latexide-core/tests/publication_review_contract.rs",
     "docs/development/contracts/v1.md",
     "integration/registry/evidence.py",
     "integration/registry/readiness.py",

@@ -14,10 +14,9 @@ use std::{
 static TEMP_ID: AtomicU64 = AtomicU64::new(1);
 #[path = "workspace_capture.rs"]
 mod capture;
+pub use self::capture::CapturedSaveBaselines;
 #[path = "workspace_analysis_capture.rs"]
 mod analysis;
-#[path = "services/vfs/mod.rs"]
-mod analysis_vfs;
 pub(crate) const HISTORY_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) const HISTORY_ENTRIES: usize = 256;
 
@@ -152,6 +151,8 @@ impl Workspace {
                 }
             }
             workspace.restore_state(state);
+            let recovered:Vec<_>=workspace.documents.keys().cloned().collect();
+            for id in recovered { workspace.qualify_open_baseline(&id); }
             workspace.completion_index.force_refresh();
             if pending.is_some() {
                 workspace.persist_recovery(None)?;
@@ -353,9 +354,12 @@ impl Workspace {
     }
 
     pub fn open_document(&mut self, relative: &str) -> Result<DocumentSnapshot> {
-        self.durable_change(|w| w.open_document_memory(relative))
+        let result=self.durable_change(|w| w.open_document_memory(relative));
+        let (document,adopted)=result?;
+        if adopted { self.qualify_open_baseline(&document.id); }
+        Ok(document)
     }
-    fn open_document_memory(&mut self, relative: &str) -> Result<DocumentSnapshot> {
+    fn open_document_memory(&mut self, relative: &str) -> Result<(DocumentSnapshot,bool)> {
         let path = self.resolve(relative)?;
         let id = path
             .strip_prefix(&self.root)
@@ -365,6 +369,7 @@ impl Workspace {
             .replace('\\', "/");
         validate_document_name(&id)?;
         if let Some(document) = self.documents.get_mut(&id) {
+            let mut adopted=false;
             // Explicit reopen may adopt a replaced file's identity, but only
             // when its exact physical bytes still equal the saved baseline.
             // Dirty text, revision, origin and undo/redo are never reset.
@@ -377,11 +382,12 @@ impl Workspace {
                         {
                             recovery.verify_project_scope(&self.root)?;
                             document.disk_identity = identity;
+                            adopted=true;
                         }
                     }
                 }
             }
-            return Ok(document.snapshot());
+            return Ok((document.snapshot(),adopted));
         }
         if self.documents.len() >= MAX_OPEN_DOCUMENTS {
             return Err(CoreError::new(
@@ -399,7 +405,7 @@ impl Workspace {
         let document = Document::load(id.clone(), path, bytes)?;
         let snapshot = document.snapshot();
         self.documents.insert(id, document);
-        Ok(snapshot)
+        Ok((snapshot,true))
     }
 
     pub fn snapshot(&self, id: &str) -> Result<DocumentSnapshot> {
@@ -538,15 +544,37 @@ impl Workspace {
         Ok(snapshot)
     }
 
+    /// Failed history calls retain the previously acknowledged editor state.
+    /// An uncertain provider publication remains selected and blocked; restoring
+    /// caller memory here is deliberately not a durable rollback or a retry.
+    fn history_change<T>(&mut self, action: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.observe_capture_change(|workspace| {
+            let before = if workspace.recovery.is_some() {
+                Some(workspace.recovery_state(None))
+            } else {
+                None
+            };
+            let result = workspace.durable_change_inner(action);
+            if let Err(error) = &result {
+                if error.code == "recovery_commit_uncertain" {
+                    if let Some(before) = before {
+                        workspace.restore_state(before);
+                    }
+                }
+            }
+            result
+        })
+    }
+
     pub fn undo(&mut self) -> Result<DocumentSnapshot> {
-        self.durable_change(|w| w.undo_memory())
+        self.history_change(|w| w.undo_memory())
     }
     fn undo_memory(&mut self) -> Result<DocumentSnapshot> {
         self.replay_history_group(true)
     }
 
     pub fn redo(&mut self) -> Result<DocumentSnapshot> {
-        self.durable_change(|w| w.redo_memory())
+        self.history_change(|w| w.redo_memory())
     }
     fn redo_memory(&mut self) -> Result<DocumentSnapshot> {
         self.replay_history_group(false)
@@ -611,7 +639,13 @@ impl Workspace {
     }
 
     pub fn save_document(&mut self, id: &str, expected_revision: u64) -> Result<DocumentSnapshot> {
-        self.observe_capture_change(|workspace| workspace.save_document_inner(id, expected_revision))
+        let pending = self.prepare_save_ack(id, expected_revision);
+        let result = self.observe_capture_change(|workspace| workspace.save_document_inner(id, expected_revision));
+        if let (Some(pending), Ok(saved)) = (pending, &result) {
+            // Includes durable recovery finalization; an Err never publishes ACK.
+            self.confirm_save_ack(pending, saved);
+        }
+        result
     }
     fn save_document_inner(&mut self, id: &str, expected_revision: u64) -> Result<DocumentSnapshot> {
         if self.recovery.is_none() {

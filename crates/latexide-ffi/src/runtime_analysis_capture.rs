@@ -37,13 +37,13 @@ impl From<&CompilerSettings> for CompilerBinding {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct RuntimeContext {
+pub(crate) struct RuntimeContext {
     session_descriptor: PathBuf,
     compiler: Option<CompilerBinding>,
 }
 
 impl RuntimeContext {
-    fn observe(runtime: &Runtime) -> Result<Self> {
+    pub(crate) fn observe(runtime: &Runtime) -> Result<Self> {
         if runtime.composition.is_some() {
             return Err(CoreError::new("composition_active", "Analysis waits for committed native composition"));
         }
@@ -102,6 +102,17 @@ impl RuntimeAnalysisGate {
         Ok(RuntimeAnalysisCapture {owner: self.owner.clone(), context, snapshot})
     }
 
+    /// Project the canonical Core policy under this actual Runtime guard.
+    /// Returned metadata is an observation, never a Save/close permission.
+    pub(crate) fn save_baselines(&self, capture: &RuntimeAnalysisCapture,
+        document_id: &str) -> Result<latexide_core::CapturedSaveBaselines>
+    {
+        self.with_revalidated_runtime(capture, |runtime| {
+            let retained = runtime.workspace.transaction_snapshot()?;
+            runtime.workspace.save_baselines_for_capture(&retained, document_id)
+        })
+    }
+
     pub(crate) fn revalidate(&self, capture: &RuntimeAnalysisCapture) -> Result<()> {
         if !Weak::ptr_eq(&self.owner, &capture.owner) {
             return Err(CoreError::new("runtime_analysis_owner_mismatch", "Analysis belongs to another Runtime allocation"));
@@ -112,5 +123,23 @@ impl RuntimeAnalysisGate {
             return Err(CoreError::new("stale_runtime_analysis", "Runtime analysis context changed"));
         }
         runtime.workspace.revalidate_analysis_snapshot(&capture.snapshot)
+    }
+    /// Execute a trusted boundary operation under this gate's actual owner
+    /// guard, after context and complete-input freshness checks. The callback
+    /// cannot retain a borrow/guard; mutation callers must return their real ACK
+    /// without trying to revalidate the now-stale pre-mutation frame afterward.
+    pub(crate) fn with_revalidated_runtime<T>(&self, capture: &RuntimeAnalysisCapture,
+        operation: impl FnOnce(&mut Runtime) -> Result<T>) -> Result<T>
+    {
+        if !Weak::ptr_eq(&self.owner, &capture.owner) {
+            return Err(CoreError::new("runtime_analysis_owner_mismatch", "Analysis belongs to another Runtime allocation"));
+        }
+        let owner = self.owner.upgrade().ok_or_else(unavailable)?;
+        let mut runtime = try_runtime(&owner)?;
+        if RuntimeContext::observe(&runtime)? != capture.context {
+            return Err(CoreError::new("stale_runtime_analysis", "Runtime analysis context changed"));
+        }
+        runtime.workspace.revalidate_analysis_snapshot(&capture.snapshot)?;
+        operation(&mut runtime)
     }
 }

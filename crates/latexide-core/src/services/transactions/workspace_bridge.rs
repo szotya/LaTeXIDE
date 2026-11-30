@@ -89,3 +89,55 @@ impl TransactionService {
             .map_err(WorkspaceTransactionError::Transaction)
     }
 }
+
+
+// A minimal typed Core commit adapter over PR211's existing one-group primitive.
+// The caller's exclusive &mut Workspace borrow spans validation and mutation;
+// a Runtime caller must retain its original Arc<Mutex<Runtime>> guard around it.
+fn transaction_position_map(text:&str,endpoints:&std::collections::BTreeSet<u32>)
+    ->Result<std::collections::BTreeMap<u32,crate::Position>,WorkspaceTransactionError> {
+    let invalid=||WorkspaceTransactionError::Transaction(TransactionError::InvalidRange);
+    let mut wanted=endpoints.iter().copied().peekable();let mut mapped=std::collections::BTreeMap::new();
+    let (mut offset,mut line,mut column)=(0u32,0u32,0u32);
+    for ch in text.chars() {
+        if wanted.peek()==Some(&offset) {mapped.insert(offset,crate::Position{line,character:column});wanted.next();}
+        if wanted.peek().is_some_and(|target|*target<offset) {return Err(invalid());}
+        if wanted.peek().is_none() {return Ok(mapped);}
+        offset=offset.checked_add(ch.len_utf16() as u32).ok_or_else(invalid)?;
+        if ch=='\n' {line=line.checked_add(1).ok_or_else(invalid)?;column=0;}
+        else {column=column.checked_add(ch.len_utf16() as u32).ok_or_else(invalid)?;}
+    }
+    if wanted.peek()==Some(&offset) {mapped.insert(offset,crate::Position{line,character:column});wanted.next();}
+    if wanted.peek().is_some() {Err(invalid())}else{Ok(mapped)}
+}
+impl TransactionService {
+    /// Consume the genuine owner-captured typed plan and commit all validated
+    /// original-coordinate edits once. This does not save or acquire another owner.
+    pub fn commit_workspace_transaction(&self,workspace:&mut Workspace,transaction:WorkspaceTransaction,origin:&str)
+        ->Result<Vec<crate::DocumentInfo>,WorkspaceTransactionError> {
+        self.revalidate_workspace_transaction(workspace,&transaction)?;
+        let invalid=||WorkspaceTransactionError::Transaction(TransactionError::InvalidRange);
+        let mut grouped:std::collections::BTreeMap<&str,Vec<&RevisionedEdit>>=std::collections::BTreeMap::new();
+        for e in &transaction.plan.edits {grouped.entry(&e.document_id).or_default().push(e);}
+        if grouped.is_empty() {return Err(WorkspaceTransactionError::Workspace(CoreError::new("transaction_empty","No edited target")));}
+        let mut batches=Vec::with_capacity(grouped.len());
+        for (id,edits) in grouped {
+            let file=transaction.snapshot.files.iter().find(|f|f.path==id).ok_or_else(invalid)?;
+            let revision=file.revision.ok_or_else(invalid)?;
+            let text=file.text().map_err(|_|invalid())?;
+            let mut endpoints=std::collections::BTreeSet::new();
+            for e in &edits {endpoints.insert(e.start_utf16);endpoints.insert(e.start_utf16.checked_add(e.length_utf16).ok_or_else(invalid)?);}
+            let positions=transaction_position_map(text,&endpoints)?;
+            let mut converted=Vec::with_capacity(edits.len());
+            for e in edits {
+                let end=e.start_utf16.checked_add(e.length_utf16).ok_or_else(invalid)?;
+                converted.push(crate::TextEdit{start:*positions.get(&e.start_utf16).ok_or_else(invalid)?,
+                    end:*positions.get(&end).ok_or_else(invalid)?,text:e.replacement.clone()});
+            }
+            batches.push((id.to_owned(),revision,converted));
+        }
+        // All target conversions complete before this last typed owner check.
+        self.revalidate_workspace_transaction(workspace,&transaction)?;
+        workspace.apply_edit_group(batches,origin).map_err(WorkspaceTransactionError::Workspace)
+    }
+}

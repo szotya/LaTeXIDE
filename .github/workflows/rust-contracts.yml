@@ -50,6 +50,7 @@ jobs:
           (root / 'artifacts').mkdir(mode=0o700)
           phase2 = Path(os.environ['LATEXIDE_P18_PHASE2_ROOT'])
           phase2.mkdir(mode=0o700, exist_ok=False)
+          (phase2 / 'fixtures').mkdir(mode=0o700)
           (phase2 / 'artifacts').mkdir(mode=0o700)
           # Diagnose the same Darwin primitive on fresh synthetic nodes only.
           # These observations do not replace any Rust assertion or gate.
@@ -79,19 +80,32 @@ jobs:
               finally:
                   os.close(fd)
           PY
+      - name: Bind fresh normal Core and FFI for Main6
+        if: runner.os == 'macOS'
+        timeout-minutes: 8
+        shell: bash
+        run: |
+          python integration/registry/p00_main_fixture.py --ci-normal-witness "$GITHUB_WORKSPACE" "$RUNNER_TEMP/latexide-p00-normal" "$GITHUB_ENV"
       - name: Verify selected common and provider profile
+        if: runner.os == 'macOS'
+        shell: bash
         env:
+          RUSTUP_TOOLCHAIN: '1.99.1'
           LATEXIDE_P18_PHASE3_ROOT: ${{ runner.temp }}/latexide-p18-standalone
           LATEXIDE_P18_PHASE2_ROOT: ${{ runner.temp }}/latexide-p18-phase2
           LATEXIDE_P18_TEX_PREFIX: ${{ runner.temp }}/latexide-p18-toolchain/texlive
           LATEXIDE_P18_TEX_RUN: ci-${{ github.run_id }}-${{ github.run_attempt }}
-        run: python integration/registry/verify.py --profile ${{ runner.os == 'macOS' && 'integrated' || 'shared' }}
+        run: python integration/registry/verify.py --profile integrated --cargo-executable "$(rustup which --toolchain 1.99.1 cargo)"
+      - name: Verify shared profile on Linux and Windows
+        if: runner.os != 'macOS'
+        run: python integration/registry/verify.py --profile shared
       - name: Show bounded failed verification logs
         if: failure()
         shell: bash
         run: |
           python - <<'PY'
           import json
+          import re
           from pathlib import Path
           root = Path.cwd().resolve()
           report = root / '.local/p00-verification/report.json'
@@ -107,6 +121,43 @@ jobs:
                       source.seek(0, 2)
                       source.seek(max(0, source.tell() - 65536))
                       print(source.read().decode('utf-8', errors='replace'), flush=True)
+                  # A failed direct image is separate from the successful Cargo
+                  # transcript. Export only bounded scalars and libtest IDs;
+                  # never its environment, nonce/proof body or arbitrary stdout.
+                  records = sorted(path.parent.glob('p01-cohort-*/normal-*.json'))
+                  if len(records) > 128:
+                      raise SystemExit('Unexpected normal record count')
+                  for record_path in records:
+                      if (record_path.is_symlink() or not record_path.is_file()
+                              or not record_path.resolve().is_relative_to(root)
+                              or record_path.stat().st_size > 1048576):
+                          raise SystemExit('Invalid normal diagnostic record')
+                      record = json.loads(record_path.read_text())
+                      command = record.get('command', [])
+                      print('P01_NORMAL_DIAGNOSTIC ' + json.dumps({
+                          'name': record.get('name'),
+                          'image': Path(command[0]).name if command else None,
+                          **{key: record.get(key) for key in
+                             ('status', 'exit_code', 'timed_out', 'duration_ms', 'launch_preparation_ms')},
+                      }), flush=True)
+                      if record.get('status') not in ('failed', 'timed_out'):
+                          continue
+                      log = Path(record['log']['path'])
+                      if (log.is_symlink() or not log.is_file()
+                              or not log.resolve().is_relative_to(root)):
+                          raise SystemExit('Invalid normal diagnostic log')
+                      with log.open('rb') as source:
+                          source.seek(0, 2)
+                          source.seek(max(0, source.tell() - 65536))
+                          tail = source.read().decode('utf-8', errors='replace')
+                      methods = []
+                      for line in tail.splitlines():
+                          match = re.match(r'^test ([A-Za-z_][A-Za-z_0-9:]*) (?:- should panic )?\.\.\.(.*)$', line)
+                          if match:
+                              outcome = match[2].strip()
+                              methods.append({'method': match[1], 'outcome': outcome
+                                              if outcome in ('ok', 'FAILED', 'ignored') else 'incomplete'})
+                      print('P01_NORMAL_LAST_METHODS ' + json.dumps(methods[-16:]), flush=True)
           PY
 
 
