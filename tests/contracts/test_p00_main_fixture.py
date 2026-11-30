@@ -304,6 +304,27 @@ class VerifierBoundaryModels(unittest.TestCase):
         spec=importlib.util.spec_from_file_location('p00_boundary_verify',ROOT/'integration/registry/verify.py')
         value=importlib.util.module_from_spec(spec);spec.loader.exec_module(value);return value
 
+    def test_process_wait_clock_excludes_prelaunch_admission_and_retains_its_duration(self):
+        v=self.verifier();clock=[0.0]
+        def prepare(*args):clock[0]=11.0;return None
+        test=self
+        class Child:
+            pid=7301
+            def wait(self,timeout):
+                test.assertEqual(timeout,10);clock[0]=11.005;return 0
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory).resolve()
+            with mock.patch.object(v.time,'monotonic',side_effect=lambda:clock[0]), \
+                 mock.patch.object(v.p00_main,'prepare_launch',side_effect=prepare), \
+                 mock.patch.object(v.subprocess,'Popen',return_value=Child()):
+                row=v.execute_step('normal-model',['inert-image'],root,root/'normal.log',10,{})
+            self.assertEqual(row['status'],'passed');self.assertEqual(row['duration_ms'],5)
+            self.assertEqual(row['launch_preparation_ms'],11000)
+            row.update(argc=1,requested_timeout=10)
+            self.assertEqual(v.p01_ci.command_record(row,['inert-image'],root),'')
+            with self.assertRaisesRegex(ValueError,'wait bound'):
+                v.p01_ci.command_record({**row,'duration_ms':10001},['inert-image'],root)
+
     def test_launch_admission_errors_remain_unrun_without_spawning(self):
         v=self.verifier()
         with tempfile.TemporaryDirectory() as directory:

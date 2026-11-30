@@ -49,11 +49,17 @@ def execute_step(name, argv, cwd, log, timeout, env=None):
     selected_env = dict(os.environ) if env is None else dict(env)
     for key in p00_main.ENV: selected_env.pop(key, None)
     p00_process = None; launch_argv = argv
-    started = time.monotonic(); timed_out = False; reason = None; code = None; child_pid = None
+    started = time.monotonic(); preparation_ms = None
+    timed_out = False; reason = None; code = None; child_pid = None
     with log.open("wb") as output:
         try:
             p00_process = p00_main.prepare_launch(name, argv, cwd, log, selected_env)
             launch_argv = p00_process["launcher"] if p00_process else argv
+            # Preserve the original process-wait interval. Admission is retained
+            # separately; it must not consume the child's unchanged finite wait.
+            admitted = time.monotonic()
+            preparation_ms = round((admitted - started) * 1000)
+            started = admitted
             child = subprocess.Popen(launch_argv, cwd=cwd, stdout=output, stderr=subprocess.STDOUT, env=selected_env,
                                      start_new_session=os.name != "nt")
             child_pid = child.pid
@@ -71,6 +77,8 @@ def execute_step(name, argv, cwd, log, timeout, env=None):
                 code = child.wait(timeout=5)
         except (OSError, ValueError) as error:
             reason = str(error)
+            if preparation_ms is None:
+                preparation_ms = round((time.monotonic() - started) * 1000)
     status = "timed_out" if timed_out else "unrun" if reason else "passed" if code == 0 else "failed"
     if p00_process and status == "passed":
         try: p00_process = p00_main.process_observation(p00_process, child_pid, argv)
@@ -78,6 +86,7 @@ def execute_step(name, argv, cwd, log, timeout, env=None):
             status = "failed"; reason = str(error)
     result = {"name": name, "command": list(argv), "status": status, "exit_code": code,
               "timed_out": timed_out, "duration_ms": round((time.monotonic() - started) * 1000),
+              "launch_preparation_ms": preparation_ms,
               "reason": reason, "child_pid": child_pid, "artifact_sha256": None,
               "log": {"kind": "command_log", "path": str(log), "sha256": digest(log)}}
     if p00_process:

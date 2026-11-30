@@ -490,7 +490,9 @@ def command_record(record, expected, scratch, timeout=10):
             f"{record.get('name')} status={record.get('status')!r} "
             f"exit_code={record.get('exit_code')!r} timed_out={record.get('timed_out')!r} "
             f"duration_ms={record.get('duration_ms')!r}")
-    uint(record.get("duration_ms"), "P01 wait bound/type", timeout * 1000)
+    uint(record.get("duration_ms"),
+         f"P01 wait bound/type: {record.get('name')} duration_ms={record.get('duration_ms')!r} bound_ms={timeout * 1000}",
+         timeout * 1000)
     require(type(record.get("argc")) is int and record["argc"] == len(expected), "P01 argc binding")
     require(type(record.get("requested_timeout")) is int and record["requested_timeout"] == timeout,
             "P01 finite own wait required")
