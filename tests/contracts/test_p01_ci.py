@@ -1091,9 +1091,10 @@ class F05RegistrationTests(unittest.TestCase):
                 record.update(status=status,exit_code=exit_code,timed_out=timed_out)
                 record["f05_namespace"].pop("inventory")
                 with patch.object(model.a,"f05_observe",side_effect=ValueError("Missing/unknown F05 namespace proof")) as observe:
-                    with self.assertRaisesRegex(ValueError,r"normal-1.*status=.*"+status+r".*exit_code="+str(exit_code)+r".*timed_out="+str(timed_out)):
+                    with self.assertRaisesRegex(ValueError,r"normal-1.*status=.*"+status+r".*exit_code="+str(exit_code)+r".*timed_out="+str(timed_out)) as caught:
                         model.a.normal_observation(proof["images"],proof["discovery"],proof["normal"],
                             Path(proof["scratch"]),proof["driver_nonce"],proof["context"],proof.get("p18"))
+                    self.assertIn("image="+repr(Path(record["command"][0]).name), str(caught.exception))
                     observe.assert_not_called()
 
     def test_normal_capture_failure_keeps_original_cause(self):

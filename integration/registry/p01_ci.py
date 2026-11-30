@@ -489,7 +489,7 @@ def command_record(record, expected, scratch, timeout=10):
             "P01 discovery/parent process did not pass: "
             f"{record.get('name')} status={record.get('status')!r} "
             f"exit_code={record.get('exit_code')!r} timed_out={record.get('timed_out')!r} "
-            f"duration_ms={record.get('duration_ms')!r}")
+            f"duration_ms={record.get('duration_ms')!r} image={Path(expected[0]).name!r}")
     uint(record.get("duration_ms"),
          f"P01 wait bound/type: {record.get('name')} duration_ms={record.get('duration_ms')!r} bound_ms={timeout * 1000}",
          timeout * 1000)

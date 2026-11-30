@@ -105,6 +105,7 @@ jobs:
         run: |
           python - <<'PY'
           import json
+          import re
           from pathlib import Path
           root = Path.cwd().resolve()
           report = root / '.local/p00-verification/report.json'
@@ -120,6 +121,43 @@ jobs:
                       source.seek(0, 2)
                       source.seek(max(0, source.tell() - 65536))
                       print(source.read().decode('utf-8', errors='replace'), flush=True)
+                  # A failed direct image is separate from the successful Cargo
+                  # transcript. Export only bounded scalars and libtest IDs;
+                  # never its environment, nonce/proof body or arbitrary stdout.
+                  records = sorted(path.parent.glob('p01-cohort-*/normal-*.json'))
+                  if len(records) > 128:
+                      raise SystemExit('Unexpected normal record count')
+                  for record_path in records:
+                      if (record_path.is_symlink() or not record_path.is_file()
+                              or not record_path.resolve().is_relative_to(root)
+                              or record_path.stat().st_size > 1048576):
+                          raise SystemExit('Invalid normal diagnostic record')
+                      record = json.loads(record_path.read_text())
+                      command = record.get('command', [])
+                      print('P01_NORMAL_DIAGNOSTIC ' + json.dumps({
+                          'name': record.get('name'),
+                          'image': Path(command[0]).name if command else None,
+                          **{key: record.get(key) for key in
+                             ('status', 'exit_code', 'timed_out', 'duration_ms', 'launch_preparation_ms')},
+                      }), flush=True)
+                      if record.get('status') not in ('failed', 'timed_out'):
+                          continue
+                      log = Path(record['log']['path'])
+                      if (log.is_symlink() or not log.is_file()
+                              or not log.resolve().is_relative_to(root)):
+                          raise SystemExit('Invalid normal diagnostic log')
+                      with log.open('rb') as source:
+                          source.seek(0, 2)
+                          source.seek(max(0, source.tell() - 65536))
+                          tail = source.read().decode('utf-8', errors='replace')
+                      methods = []
+                      for line in tail.splitlines():
+                          match = re.match(r'^test ([A-Za-z_][A-Za-z_0-9:]*) (?:- should panic )?\.\.\.(.*)$', line)
+                          if match:
+                              outcome = match[2].strip()
+                              methods.append({'method': match[1], 'outcome': outcome
+                                              if outcome in ('ok', 'FAILED', 'ignored') else 'incomplete'})
+                      print('P01_NORMAL_LAST_METHODS ' + json.dumps(methods[-16:]), flush=True)
           PY
 
 
