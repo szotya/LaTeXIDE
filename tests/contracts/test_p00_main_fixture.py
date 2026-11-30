@@ -160,6 +160,38 @@ class MainFixtureContracts(unittest.TestCase):
         record={'status':'passed','exit_code':0,'timed_out':False,'log':proof['cargo_log']}
         return p00.review_presence_observation(ROOT,record,proof,parser.libtest_observation)
 
+    def test_actual_execute_step_command_log_schema_preserves_review_presence_and_tamper_refusal(self):
+        verifier_spec=importlib.util.spec_from_file_location('publication_command_log_verify',ROOT/'integration/registry/verify.py')
+        verifier=importlib.util.module_from_spec(verifier_spec);verifier_spec.loader.exec_module(verifier)
+        proof=self.publication_presence_fixture()
+        def produce(row):
+            path=Path(row['log']['path']);raw=path.read_bytes()
+            class InertChild:
+                pid=7301
+                def wait(self,timeout):
+                    if timeout!=10:raise AssertionError('Changed model timeout')
+                    return 0
+            def popen(*args,**kwargs):
+                kwargs['stdout'].write(raw)
+                return InertChild()
+            with mock.patch.object(verifier.p00_main,'prepare_launch',return_value=None), \
+                 mock.patch.object(verifier.subprocess,'Popen',side_effect=popen):
+                result=verifier.execute_step('inert-presence',['INERT-NEVER-EXECUTED'],self.root,path,10,{})
+            self.assertEqual(set(result['log']),{'kind','path','sha256'})
+            self.assertEqual(result['log']['kind'],'command_log')
+            return result
+        proof['normal'][0]=produce(proof['normal'][0])
+        for role in ('all','ignored'):
+            proof['discovery'][0][role]=produce(proof['discovery'][0][role])
+        proof['cargo_log']=produce({'log':proof['cargo_log']})['log']
+        self.assertEqual(self.observe_publication(proof)['methods'],list(REVIEW_METHODS))
+        row=proof['normal'][0];path=Path(row['log']['path']);raw=path.read_bytes()
+        changed=copy.deepcopy(proof)
+        changed['normal'][0]['log']['bytes']=len(raw)+1
+        with self.assertRaises(ValueError):self.observe_publication(changed)
+        path.write_bytes(raw.replace(b' ... ok',b' ... NO',1))
+        with self.assertRaises(ValueError):self.observe_publication(proof)
+
     def test_all_five_publication_ids_are_required_in_discovery_normal_and_cargo(self):
         proof=self.publication_presence_fixture()
         self.assertEqual(self.observe_publication(proof)['methods'],list(REVIEW_METHODS))

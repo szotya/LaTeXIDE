@@ -297,11 +297,18 @@ def review_presence_observation(root, record, proof, parse_outcomes):
                 and row['exit_code']==0 and row.get('timed_out') is False,
                 'P00 publication review process failed')
         expected=row['log'];bound_image(expected)
+        # execute_step's command_log pins path/hash. Retain all supplied fields,
+        # and freeze read length/mode from that already hash-admitted file.
+        admitted=binding(expected['path'])
+        require(admitted['sha256']==expected['sha256'],
+                'P00 publication review log changed before read')
         with Path(expected['path']).open('rb') as stream:
             raw=stream.read(limit+1)
-        require(len(raw)<=limit and len(raw)==expected['bytes']
+        require(len(raw)<=limit and len(raw)==admitted['bytes']
                 and hashlib.sha256(raw).hexdigest()==expected['sha256'],
                 'P00 publication review log bytes/quota changed')
+        require(binding(expected['path'])==admitted,
+                'P00 publication review log changed after read')
         bound_image(expected)
         return raw.decode('utf-8')
     pair=proof['discovery'][index]
