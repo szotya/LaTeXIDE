@@ -447,10 +447,23 @@ class P02VerifierHooks(unittest.TestCase):
             path = Path(args[1]); path.write_text(json.dumps(m.a.read(path), indent=2))
             return original_validate(*args, **kwargs)
         final = patch.object(v.p02_ci, "validate", side_effect=late_reformat) if reformat_at_final else nullcontext()
-        with patch.object(v, "execute_step", m.execute), final:
+        # This fake Cargo model owns only P02 inputs. Provisioned TeX roots
+        # from the outer real CI run must not opt this inert root into P18.
+        p18_keys = (*module("p18_ci").FIXTURE_ENV, "LATEXIDE_P18_CARGO_PID")
+        model_env = {key: value for key, value in os.environ.items() if key not in p18_keys}
+        with patch.dict(os.environ, model_env, clear=True), patch.object(v, "execute_step", m.execute), final:
             report = v.run_checks(m.root, list(m.a.SOURCE_PINS), [step], m.logs, 10)
         report["selection"] = {"platform": sys.platform, "machine": __import__("platform").machine()}
         return v, m, step, report
+
+    def test_inherited_p18_opt_in_does_not_enter_inert_p02_model(self):
+        p18 = module("p18_ci")
+        inherited = {key: "inert-foreign-P18-input" for key in (*p18.FIXTURE_ENV, "LATEXIDE_P18_CARGO_PID")}
+        with patch.dict(os.environ, inherited):
+            v, m, step, report = self.run_model()
+            self.assertEqual(report["status"], "passed", report["checks"])
+            self.assertTrue(all(not (set(inherited) & set(env)) for env in m.environments))
+            self.assertEqual({key: os.environ[key] for key in inherited}, inherited)
 
     def test_actual_verifier_provisions_then_revalidates_inert_cargo_model(self):
         v, m, step, report = self.run_model()

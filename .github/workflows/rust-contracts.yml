@@ -87,12 +87,18 @@ jobs:
         run: |
           python integration/registry/p00_main_fixture.py --ci-normal-witness "$GITHUB_WORKSPACE" "$RUNNER_TEMP/latexide-p00-normal" "$GITHUB_ENV"
       - name: Verify selected common and provider profile
+        if: runner.os == 'macOS'
+        shell: bash
         env:
+          RUSTUP_TOOLCHAIN: '1.99.1'
           LATEXIDE_P18_PHASE3_ROOT: ${{ runner.temp }}/latexide-p18-standalone
           LATEXIDE_P18_PHASE2_ROOT: ${{ runner.temp }}/latexide-p18-phase2
           LATEXIDE_P18_TEX_PREFIX: ${{ runner.temp }}/latexide-p18-toolchain/texlive
           LATEXIDE_P18_TEX_RUN: ci-${{ github.run_id }}-${{ github.run_attempt }}
-        run: python integration/registry/verify.py --profile ${{ runner.os == 'macOS' && 'integrated' || 'shared' }}
+        run: python integration/registry/verify.py --profile integrated --cargo-executable "$(rustup which --toolchain 1.99.1 cargo)"
+      - name: Verify shared profile on Linux and Windows
+        if: runner.os != 'macOS'
+        run: python integration/registry/verify.py --profile shared
       - name: Show bounded failed verification logs
         if: failure()
         shell: bash

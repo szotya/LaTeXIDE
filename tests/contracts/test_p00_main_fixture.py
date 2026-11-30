@@ -37,9 +37,10 @@ class MainFixtureContracts(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'carrier changed'):p00.catalog(self.root,'darwin')
 
     def test_missing_witness_refuses_before_launch(self):
-        if os.name!='posix':
-            self.assertIsNone(p00.catalog(ROOT,'win32'));return
-        with self.assertRaisesRegex(ValueError,'witness not provided'):
+        # Only model the Mac selection precondition. No backend/process is
+        # reached before the missing-witness guard, on any test host.
+        with mock.patch.object(p00,'catalog',return_value={'methods':list(p00.METHODS)}), \
+                self.assertRaisesRegex(ValueError,'witness not provided'):
             p00.create_context(ROOT,self.root/'unused','a'*32,'b'*64,['cargo','test'],{})
         self.assertFalse((self.root/'unused').exists())
 
