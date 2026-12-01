@@ -415,7 +415,16 @@ class P02VerifierHooks(unittest.TestCase):
                     actual = original_mode(path)
                     return 0o644 if Path(path).suffix == ".rs" and actual == 0o666 else actual
                 boundary = patch.object(v.p01_ci, "_mode", virtual_mac_source_mode) if os.name == "nt" and platform == "darwin" else nullcontext()
-                with boundary:
+                original_p03_pin = v.p03_ci.pin
+                def virtual_mac_p03_source_pin(path):
+                    row = original_p03_pin(path)
+                    names = {v.p03_ci.RUNNER, v.p03_ci.CONSUMER,
+                             v.p03_ci.PROGRESS_RUNNER, v.p03_ci.PROGRESS_CONSUMER}
+                    if Path(path).relative_to(ROOT).as_posix() in names and row["mode"] == 0o666:
+                        return {**row, "mode": 0o644}
+                    return row
+                p03_boundary = patch.object(v.p03_ci, "pin", virtual_mac_p03_source_pin) if os.name == "nt" and platform == "darwin" else nullcontext()
+                with boundary, p03_boundary:
                     steps = v.build_steps(ROOT, args, platform, machine)
                 rust = next(step for step in steps if step["name"] == "rust-workspace")
                 clean = next(step for step in steps if step["name"] == "runtime-clean")

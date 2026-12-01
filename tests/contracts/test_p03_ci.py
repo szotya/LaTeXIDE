@@ -159,6 +159,14 @@ class P03ProgressCIAdmissionTests(unittest.TestCase):
                 return getattr(native_os, name)
         with patch.object(reader, "os", NoNoFollow()):
             self.assertEqual(reader.identity(path), expected)
+            actual_fstat=native_os.fstat
+            def descriptor_role(fd):
+                row=actual_fstat(fd)
+                fields={n:getattr(row,n) for n in dir(row) if n.startswith("st_")}
+                fields.update(st_ctime_ns=row.st_ctime_ns+1,st_nlink=row.st_nlink+1)
+                return SimpleNamespace(**fields)
+            with patch.object(native_os,"fstat",side_effect=descriptor_role):
+                self.assertEqual(reader.identity(path),expected)
             actual_lstat = Path.lstat
             row = actual_lstat(path)
             fields = {n:getattr(row,n) for n in dir(row) if n.startswith("st_")}

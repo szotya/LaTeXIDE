@@ -265,7 +265,7 @@ static int reply_json_value(const char **at, const char *end, unsigned depth) {
     }
     return 1;
 }
-static int reply_json_ok(const char *frame, size_t length) {
+static int reply_json_fields(const char *frame, size_t length, int result_role) {
     const char *at = frame, *end = frame + length;
     unsigned seen = 0;
     reply_json_space(&at, end);
@@ -274,19 +274,20 @@ static int reply_json_ok(const char *frame, size_t length) {
     for (;;) {
         const char *key; size_t size;
         if (!reply_json_string(&at, end, &key, &size)) return 0;
-        /* Canonical producer field names are unescaped; reject alternate or
-           duplicate escaped spellings rather than assigning ambiguous roles. */
         if (memchr(key, '\\', size) != NULL) return 0;
         reply_json_space(&at, end);
         if (at == end || *at++ != ':') return 0;
         reply_json_space(&at, end);
         const char *value = at;
         if (!reply_json_value(&at, end, 0)) return 0;
-        unsigned field = size == 2 && memcmp(key, "ok", 2) == 0 ? 1u :
-            size == 16 && memcmp(key, "protocol_version", 16) == 0 ? 2u : 0u;
+        unsigned field = !result_role && size == 2 && memcmp(key, "ok", 2) == 0 ? 1u :
+            result_role && size == 16 && memcmp(key, "protocol_version", 16) == 0 ? 2u :
+            !result_role && size == 6 && memcmp(key, "result", 6) == 0 ? 2u : 0u;
         if (field) {
-            if ((seen & field) != 0 || (field == 1 && (at - value != 4 || memcmp(value, "true", 4) != 0)) ||
-                (field == 2 && (at - value != 1 || *value != '1'))) return 0;
+            if ((seen & field) != 0) return 0;
+            if (field == 1 && (at - value != 4 || memcmp(value, "true", 4) != 0)) return 0;
+            if (field == 2 && (result_role ? (at - value != 1 || *value != '1') :
+                    !reply_json_fields(value, (size_t)(at - value), 1))) return 0;
             seen |= field;
         }
         reply_json_space(&at, end);
@@ -297,17 +298,25 @@ static int reply_json_ok(const char *frame, size_t length) {
         reply_json_space(&at, end);
     }
     reply_json_space(&at, end);
-    return seen == 3 && at == end;
+    return seen == (result_role ? 2u : 3u) && at == end;
+}
+static int reply_json_ok(const char *frame, size_t length) {
+    return reply_json_fields(frame, length, 0);
 }
 static int reply_json_selfcheck(void) {
-    const char *good[] = {"{\"ok\":true,\"protocol_version\":1}",
-        " { \"protocol_version\" : 1, \"result\" : [null,false,1.5e2,{\"x\":\"string\"}], \"ok\" : true } "};
-    const char *bad[] = {"{\"ok\":true,\"protocol_version\":10}", "{\"ok\":true,\"protocol_version\":1.0}",
-        "{\"ok\":false,\"protocol_version\":1}", "{\"ok\":true,\"protocol_version\":true}",
-        "{\"ok\":false,\"nested\":{\"ok\":true},\"protocol_version\":1}",
-        "{\"ok\":true,\"ok\":false,\"protocol_version\":1}", "{\"ok\":true,\"protocol_version\":1}junk",
-        "{\"ok\":false,\"protocol_version\":1}\n{\"ok\":true,\"protocol_version\":1}",
-        "{\"ok\":true,\"protocol_version\":1,}", "{\"ok\":true,\"protocol_version\":01}"};
+    const char *good[] = {"{\"ok\":true,\"result\":{\"protocol_version\":1}}",
+        " { \"result\" : {\"protocol_version\":1,\"nested\":[null,false,1.5e2]}, \"ok\" : true } "};
+    const char *bad[] = {"{\"ok\":true,\"result\":{\"protocol_version\":10}}",
+        "{\"ok\":true,\"result\":{\"protocol_version\":1.0}}",
+        "{\"ok\":true,\"result\":{\"protocol_version\":true}}",
+        "{\"ok\":false,\"result\":{\"protocol_version\":1}}",
+        "{\"ok\":true,\"protocol_version\":1}",
+        "{\"ok\":true,\"result\":{\"nested\":{\"protocol_version\":1}}}",
+        "{\"ok\":true,\"result\":{\"protocol_version\":1,\"protocol_version\":10}}",
+        "{\"ok\":true,\"ok\":false,\"result\":{\"protocol_version\":1}}",
+        "{\"ok\":true,\"result\":{\"protocol_version\":1}}junk",
+        "{\"ok\":false}\n{\"ok\":true,\"result\":{\"protocol_version\":1}}",
+        "{\"ok\":true,\"result\":{\"protocol_version\":01}}"};
     for (size_t i = 0; i < sizeof(good)/sizeof(good[0]); ++i) if (!reply_json_ok(good[i], strlen(good[i]))) return 0;
     for (size_t i = 0; i < sizeof(bad)/sizeof(bad[0]); ++i) if (reply_json_ok(bad[i], strlen(bad[i]))) return 0;
     return 1;

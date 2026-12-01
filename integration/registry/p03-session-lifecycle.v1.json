@@ -20,14 +20,14 @@
     "tests/ffi_session_lifecycle.c": {
       "kind": "file",
       "mode": 420,
-      "size": 20184,
-      "sha256": "b8002a5bc8fb17e9d7830e6a79eac104a6a359ca5d7898f56503fa1c92101598"
+      "size": 20607,
+      "sha256": "dab992c7c4384fe9a91c8e8e30490b07a1db0b00585b762a6c097926888b0a5e"
     },
     "tests/contracts/test_session_lifecycle.py": {
       "kind": "file",
       "mode": 420,
-      "size": 18680,
-      "sha256": "35f09b8ff88f5141ad05ab9f06939fc852426e4a9434fde2d9b7f56d01472fc2"
+      "size": 18945,
+      "sha256": "a066d85c365722b93f7f8f8509afd9bd2a69bb75b326f082035398d70d5c6c42"
     }
   },
   "sdk_relative_files": [

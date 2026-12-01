@@ -59,7 +59,7 @@ class Model:
         test.enterContext(patch.object(self.a,'F05_SOURCE_PINS',{}))
         if verifier:test.enterContext(patch.object(verifier.evidence.p01_ci,'F05_SOURCE_PINS',{}))
         base=fixture_parent()
-        self.root=Path(tempfile.mkdtemp(prefix='synthetic-p01-',dir=base)).resolve(strict=True)
+        self.root=Path(tempfile.mkdtemp(prefix='synthetic-p01-',dir=base))
         self.calls=[];self.mode=None;self.extra_ids=[];self.extra_ignored=[];self.env={};self.normal_envs=[];self.p18_images={}
         self.all_ids=sorted([*self.a.EXCLUDED,'ordinary_contract'])
         self.run_id=secrets.token_hex(16)

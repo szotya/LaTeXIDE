@@ -53,12 +53,15 @@ def read_identity(path: Path, limit=None):
             opened = os.fstat(stream.fileno())
             same = lambda s: (s.st_dev, s.st_ino, s.st_uid, s.st_mode, s.st_nlink,
                               s.st_size, s.st_mtime_ns, s.st_ctime_ns)
-            require(same(opened) == same(before), "input_replaced")
+            require((opened.st_dev, opened.st_ino, opened.st_size) ==
+                    (before.st_dev, before.st_ino, before.st_size), "input_replaced")
             raw = None if limit is None else stream.read(limit + 1)
             require(raw is None or len(raw) <= limit, "receipt_quota")
             digest = hashlib.file_digest(stream, "sha256").hexdigest() if raw is None else hashlib.sha256(raw).hexdigest()
             after = os.fstat(stream.fileno())
-        require(same(opened) == same(after) == same(path.lstat()), "input_changed")
+        # Named-path and open-descriptor metadata are separate OS roles. Some
+        # Windows stat fields differ between them; each role must stay unchanged.
+        require(same(opened) == same(after) and same(before) == same(path.lstat()), "input_changed")
         return {"kind": "file", "mode": stat.S_IMODE(after.st_mode), "size": after.st_size, "sha256": digest}, raw
     except OSError as error:
         raise Refusal("missing_input") from error
