@@ -185,7 +185,7 @@ class Model:
         else:raise AssertionError('Unexpected model command: '+name)
         with log.open('x',encoding='utf-8',newline='\n') as f:f.write(text)
         row={'name':name,'command':list(argv),'status':'passed','exit_code':0,'timed_out':False,
-             'duration_ms':1,'child_pid':child_pid,
+             'duration_ms':1,'child_pid':child_pid,'parent_pid':os.getpid(),
              'log':{'kind':'command_log','path':str(log),'sha256':hashlib.sha256(log.read_bytes()).hexdigest()},
              'fixture_execution_domain':'synthetic-Python-model'}
         if name=='rust-workspace':
@@ -1329,20 +1329,21 @@ class FFIPartitionEndToEndTests(unittest.TestCase):
     Only the external Cargo/libtest process boundary and legacy opaque source
     inputs are modeled. No Rust/compiler/Session process is launched.
     """
-    def model(self):
+    def model(self, image_kind="ffi"):
         m=Model(self);original=m.execute
-        binary=m.target/'debug/deps/latexide_ffi-abcdef0123456789'
+        target='latexide_ffi' if image_kind=='ffi' else 'security_policy_contract'
+        binary=m.target/('debug/deps/'+target+'-abcdef0123456789')
         binary.write_bytes(b'INERT FFI UNIT IMAGE, NEVER EXECUTED');binary.chmod(0o700)
         if os.name=='nt':
             actual_mode=m.a._mode
             self.enterContext(patch.object(m.a,'_mode',side_effect=lambda p:0o700 if Path(p).resolve(strict=False)==binary.resolve() else actual_mode(p)))
-        source=m.root/'crates/latexide-ffi/src/lib.rs';source.parent.mkdir(parents=True,exist_ok=True)
+        source=m.root/('crates/latexide-ffi/src/lib.rs' if image_kind=='ffi' else 'crates/latexide-core/tests/security_policy_contract.rs');source.parent.mkdir(parents=True,exist_ok=True)
         source.write_bytes(b'INERT SOURCE ROLE ONLY; NOT RUST')
         methods=[f'partition_contract::method_{i:03}' for i in range(40)]
         def execute(name,argv,cwd,log,timeout,env=None):
             if name=='rust-workspace':
                 row=original(name,argv,cwd,log,timeout,env)
-                artifact={'reason':'compiler-artifact','target':{'name':'latexide_ffi','src_path':str(source)},
+                artifact={'reason':'compiler-artifact','target':{'name':target,'src_path':str(source)},
                     'profile':{'test':True},'fresh':False,'executable':str(binary)}
                 with Path(log).open('a',encoding='utf-8',newline='\n') as f:
                     f.write(json.dumps(artifact)+'\nRunning unittests src/lib.rs (inert-FFI-image)\n')
@@ -1360,10 +1361,10 @@ class FFIPartitionEndToEndTests(unittest.TestCase):
                 raw+=f'test result: ok. {len(selected)} passed; 0 failed; 0 ignored; 0 measured; {40-len(selected)} filtered out;\n'
             log.write_text(raw,encoding='utf-8',newline='\n')
             return {'name':name,'command':list(argv),'status':'passed','exit_code':0,'timed_out':False,
-                'duration_ms':1,'child_pid':9000+len(m.calls),'log':{'kind':'command_log','path':str(log),'sha256':hashlib.sha256(log.read_bytes()).hexdigest()}}
+                'duration_ms':1,'child_pid':9000+len(m.calls),'parent_pid':os.getpid(),'log':{'kind':'command_log','path':str(log),'sha256':hashlib.sha256(log.read_bytes()).hexdigest()}}
         m.execute=execute;proof=m.capture();qualified=m.validate()
         self.assertEqual(qualified['normal_methods'],41)
-        envelope=proof['normal'][1];self.assertEqual(envelope['variant'],m.a.FFI_NORMAL_VARIANT)
+        envelope=proof['normal'][1];self.assertEqual(envelope['variant'],m.a.FFI_NORMAL_VARIANT if image_kind=="ffi" else m.a.SECURITY_NORMAL_VARIANT)
         self.assertEqual([len(x['methods']) for x in envelope['plan']],[16,16,8])
         self.assertEqual(sorted(n for x in envelope['plan'] for n in x['methods']),methods)
         self.assertEqual(len([x for x in m.calls if x[0].startswith('normal-1-p')]),3)
@@ -1471,5 +1472,42 @@ class FFIPartitionEndToEndTests(unittest.TestCase):
             with self.subTest(fault=fault):self.refused(m,p)
 
 
-if __name__=='__main__':unittest.main()
 
+
+
+
+    def test_security_partition_full_coverage_and_strict_mutants(self):
+        import copy
+        m,original=self.model("security")
+        for fault in ("missing", "duplicate", "unknown", "variant", "parent", "timeout", "source"):
+            p=copy.deepcopy(original)
+            if fault=="missing":p["normal"][1]["plan"].pop()
+            elif fault=="duplicate":p["normal"][1]["plan"].append(copy.deepcopy(p["normal"][1]["plan"][0]))
+            elif fault=="unknown":p["normal"][1]["plan"][0]["methods"][0]="unknown::injected"
+            elif fault=="variant":p["normal"][1]["variant"]=m.a.FFI_NORMAL_VARIANT
+            elif fault=="source":p["normal"][1]["binding"]["source_sha256"]="0"*64
+            else:
+                path,row=self.child(m,p)
+                if fault=="parent":row["parent_pid"]+=1
+                else:row.update(status="timed_out",exit_code=-9,timed_out=True,duration_ms=10001)
+                self.reseal_child(m,p,path,row)
+            with self.subTest(fault=fault):self.refused(m,p)
+
+    def test_security_partition_p18_current_namespace_is_not_ffi_namespace(self):
+        m=Model(self);m.enable_p18();proof=m.capture();qualified=m.validate()
+        self.assertEqual(qualified["normal_methods"],7)
+        index=next(i for i,img in enumerate(proof["images"]) if img["target"]=="security_policy_contract")
+        envelope=proof["normal"][index]
+        self.assertEqual(envelope["variant"],m.a.SECURITY_NORMAL_VARIANT)
+        self.assertEqual(len(envelope["plan"]),1)
+        row=m.a.read(envelope["records"][0]["path"])
+        self.assertEqual(set(row["p18_namespace"]["outputs"]),{"2","3"})
+        self.assertEqual(row["parent_pid"],os.getpid())
+        path=Path(envelope["records"][0]["path"])
+        row["p18_namespace"]["environment"]["LATEXIDE_P18_FIXTURE_NONCE"]="0"*64
+        path.write_text(json.dumps(row));path.chmod(0o600)
+        envelope["records"][0]=m.a.binding(path)
+        with self.assertRaises(ValueError):m.validate(proof)
+
+
+if __name__=='__main__':unittest.main()

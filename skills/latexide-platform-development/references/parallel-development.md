@@ -245,3 +245,6 @@ For private Session fixture qualification, explicitly declare the owned verifier
 
 
 Keep an inert component hook test within its named component. A P02-only cross-platform plan has no native P03 witness: isolate that dependency in the unit fixture, and separately test the real P03 catalog and stale-source refusal. The actual Mac standard pipeline must still admit the real P03 catalog and execute its required normal C ABI steps; a unit seam is never native acceptance.
+
+
+A whole direct test image can exceed its finite child deadline even when Cargo passes. Preserve that failed cohort and partition the exact admitted image deterministically by fresh discovery, rather than increasing the deadline. Version the role, require complete disjoint method coverage and exact named outcomes, retain actual compile/source/image/driver-parent binding, and qualify TeX namespaces for each selected child. FFI Main6 admission remains a distinct role; inert executor tests are not native acceptance.

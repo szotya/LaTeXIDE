@@ -90,7 +90,7 @@ def execute_step(name, argv, cwd, log, timeout, env=None):
     result = {"name": name, "command": list(argv), "status": status, "exit_code": code,
               "timed_out": timed_out, "duration_ms": round((time.monotonic() - started) * 1000),
               "launch_preparation_ms": preparation_ms,
-              "reason": reason, "child_pid": child_pid, "artifact_sha256": None,
+              "reason": reason, "child_pid": child_pid, "parent_pid": os.getpid(), "artifact_sha256": None,
               "log": {"kind": "command_log", "path": str(log), "sha256": digest(log)}}
     if p00_process:
         result.update(launcher_command=list(launch_argv), p00_process=p00_process,

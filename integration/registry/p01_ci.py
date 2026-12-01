@@ -300,6 +300,7 @@ def phase_binding(record, name, image, context, scratch, nonce):
 
 FFI_NORMAL_VARIANT = "p01-ffi-normal-partitions-v1"
 FFI_NORMAL_GROUP_SIZE = 16
+SECURITY_NORMAL_VARIANT = "p01-security-normal-partitions-v1"
 
 def _partition_main_module():
     spec=importlib.util.spec_from_file_location("p01_partition_main",Path(__file__).with_name("p00_main_fixture.py"))
@@ -307,6 +308,17 @@ def _partition_main_module():
 
 def ffi_partitioned_image(root, image):
     return image["target"]=="latexide_ffi" and Path(image["src_path"]).resolve()==Path(root).resolve()/"crates/latexide-ffi/src/lib.rs"
+
+def security_partitioned_image(root, image):
+    return (image["target"] == "security_policy_contract" and
+            Path(image["src_path"]).resolve() == Path(root).resolve()/"crates/latexide-core/tests/security_policy_contract.rs")
+
+def partitioned_image(root, image):
+    return ffi_partitioned_image(root, image) or security_partitioned_image(root, image)
+
+def partition_variant(root, image):
+    require(partitioned_image(root, image), "Unknown partition image role")
+    return SECURITY_NORMAL_VARIANT if security_partitioned_image(root, image) else FFI_NORMAL_VARIANT
 
 def normal_phase_index(name):
     match=re.fullmatch(r"normal-(0|[1-9][0-9]*)(?:-p([0-9]{3}))?",name)
@@ -318,7 +330,7 @@ def normal_image_phase(name):
     return "normal-" + str(normal_phase_index(name))
 
 def ffi_partition_plan(root, image, discovered, index):
-    require(ffi_partitioned_image(root,image) and image["fresh"] is False,"Current fresh FFI partition image required")
+    require(partitioned_image(root,image) and image["fresh"] is False,"Current fresh partition image required")
     require(type(discovered) is list and len(discovered)==len(set(discovered)) and
             all(type(n) is str and re.fullmatch(r"[A-Za-z_][A-Za-z_0-9:]*",n) for n in discovered),"Invalid FFI discovery")
     wanted=sorted(set(discovered)-set(EXCLUDED));require(wanted,"Zero FFI normal methods")
@@ -327,6 +339,13 @@ def ffi_partition_plan(root, image, discovered, index):
         methods=sorted(methods)
         require(methods and set(methods).issubset(wanted) and not claimed.intersection(methods),"Missing/overlapping FFI family")
         claimed.update(methods);groups.append({"family":label,"methods":methods})
+    if security_partitioned_image(root, image):
+        for offset in range(0, len(wanted), FFI_NORMAL_GROUP_SIZE):
+            family("security-methods-"+str(offset//FFI_NORMAL_GROUP_SIZE), wanted[offset:offset+FFI_NORMAL_GROUP_SIZE])
+        require(groups and len(groups)<1000 and claimed==set(wanted), "Incomplete security plan")
+        for number, group in enumerate(groups):
+            group["phase"]="normal-"+str(index)+"-p"+f"{number:03}"
+        return groups
     main=_partition_main_module().catalog(root)
     if main is not None:family("main6",main["methods"])
     f05=f05_methods(root)
@@ -365,11 +384,19 @@ def ffi_partition_header(root, image, context, nonce, driver_pid):
     require(type(driver_pid) is int and driver_pid>0,"FFI actual driver parent")
     compile_binding=ffi_compile_binding(root,context)
     if "parent_pid" in compile_binding:require(driver_pid==compile_binding["parent_pid"],"FFI compile/normal driver parent changed")
-    return {"variant":FFI_NORMAL_VARIANT,"image":image["binary"],"source_sha256":context["source_sha256"],
+    return {"variant":partition_variant(root,image),"image":image["binary"],"source_sha256":context["source_sha256"],
             "compile_binding":compile_binding,"driver_nonce":nonce,"driver_pid":driver_pid}
 
 def ffi_partition_process_admission(root, record, image, plan, header, context):
     require(same(record.get("partition_binding"),{**header,**plan}),"FFI partition source/image/compile/parent/nonce binding changed")
+    if security_partitioned_image(root, image):
+        require(header["variant"]==SECURITY_NORMAL_VARIANT and "p00_process" not in record,
+                "Security child cannot impersonate Main6 image admission")
+        require(type(record.get("parent_pid")) is int and record["parent_pid"]==header["driver_pid"] and
+                type(record.get("child_pid")) is int and record["child_pid"]>0,
+                "Security direct child/parent identity changed")
+        require(same(binding(image["binary"]["path"]),image["binary"]), "Security image replaced")
+        return None
     if header["compile_binding"]["role"]=="p00-actual-Cargo-launch64":
         p00=_partition_main_module();process=record.get("p00_process");require(type(process) is dict,"FFI per-child admission missing")
         observed=p00.process_observation(process,record["child_pid"],record["command"])
@@ -399,7 +426,7 @@ def _ffi_record_reference(reference, scratch, phase):
 
 def ffi_partition_records(root,image,discovery,envelope,index,scratch,nonce,context):
     require(type(envelope) is dict and set(envelope)=={"variant","binding","plan","records"} and
-            envelope["variant"]==FFI_NORMAL_VARIANT,"Unknown/missing FFI partition variant")
+            envelope["variant"]==partition_variant(root,image),"Unknown/missing FFI partition variant")
     ids=parse_discovery(text(discovery["all"]["log"]["path"]));plan=ffi_partition_plan(root,image,ids,index)
     require(type(envelope["plan"]) is list and same(envelope["plan"],plan),"FFI plan missing/duplicate/unknown/reordered methods")
     require(type(envelope["binding"]) is dict and type(envelope["binding"].get("driver_pid")) is int,"FFI driver type")
@@ -423,22 +450,22 @@ def ffi_partition_observation(root,image,discovery,envelope,index,scratch,nonce,
             "observation_sha256":hashlib.sha256(json.dumps(observations[0],sort_keys=True,separators=(",",":"),allow_nan=False).encode()).hexdigest()})
     discovered=parse_discovery(text(discovery["all"]["log"]["path"]));wanted=sorted(set(discovered)-set(EXCLUDED))
     require(Counter(x["method_id"] for x in identities)==Counter(wanted),"FFI complete disjoint method coverage")
-    return identities,{"variant":FFI_NORMAL_VARIANT,"binary":image["binary"],"method_ids":wanted,"partitions":parts}
+    return identities,{"variant":partition_variant(root,image),"binary":image["binary"],"method_ids":wanted,"partitions":parts}
 
 def _normal_p02_selected(root,image,ids,partitioned=False):
     if partitioned and not any(n.startswith(_p02_module().FFI) for n in ids):return False
     return _p02_module().selected(root,image,ids)
 
-def run_ffi_partitions(root,image,discovery,index,scratch,nonce,context,invoke):
+def run_ffi_partitions(root,image,discovery,index,scratch,nonce,context,invoke,p18=None):
     ids=parse_discovery(text(discovery["all"]["log"]["path"]));plan=ffi_partition_plan(root,image,ids,index)
     header=ffi_partition_header(root,image,context,nonce,os.getpid());references=[]
     for group in plan:
         row=invoke(group["phase"],ffi_partition_command(image,group["methods"]),image,
                    normal_ids=group["methods"],partition_binding={**header,**group})
         ffi_partition_process_admission(root,row,image,group,header,context)
-        normal_observation([image],[discovery],[row],scratch,nonce,context,None,ffi_child=group)
+        normal_observation([image],[discovery],[row],scratch,nonce,context,p18,ffi_child=group)
         references.append(binding(Path(scratch)/(group["phase"]+".json")))
-    return {"variant":FFI_NORMAL_VARIANT,"binding":header,"plan":plan,"records":references}
+    return {"variant":partition_variant(root,image),"binding":header,"plan":plan,"records":references}
 
 
 def normal_command(image, ids):
@@ -567,7 +594,7 @@ def normal_observation(images, discoveries, records, scratch, nonce, context, p1
     require(type(records) is list and len(records) == len(images), "Missing normal image partition")
     identities, observations = [], []
     for index, (image, discovery, record) in enumerate(zip(images, discoveries, records)):
-        if ffi_child is None and ffi_partitioned_image(Path(context["source_root"] if context.get("suite")=="p01-build-only-cohorts" else context["cwd"]),image):
+        if ffi_child is None and partitioned_image(Path(context["source_root"] if context.get("suite")=="p01-build-only-cohorts" else context["cwd"]),image):
             selected,observed=ffi_partition_observation(Path(context["cwd"]),image,discovery,record,index,scratch,nonce,context,p18)
             identities.extend(selected);observations.append(observed);continue
         name = ffi_child["phase"] if ffi_child is not None else "normal-" + str(index)
@@ -583,17 +610,18 @@ def normal_observation(images, discoveries, records, scratch, nonce, context, p1
             require(error_field not in record,
                     f"P01 {name} {error_field}: {record.get(error_field)!r}")
         if ffi_child is not None:
-            require(not re.search(r"P18_PHASE[23]_TEX_(?:ARTIFACTS|IDENTITY)=",raw),"Unbound P18 output in FFI partition")
+            if not security_partitioned_image(Path(context["cwd"]),image):
+                require(not re.search(r"P18_PHASE[23]_TEX_(?:ARTIFACTS|IDENTITY)=",raw),"Unbound P18 output in FFI partition")
             if ffi_child["family"]!="main6":require(not re.search(r"P00_MAIN_(?:PARENT|SOURCE|FIXTURE|DONE|ORACLE) ",raw),"Main6 marker outside its partition")
             if ffi_child["family"]!="p02":require(not re.search(r"P02_(?:RUNTIME|WORKSPACE)_FIXTURE ",raw),"P02 marker outside its partition")
             if ffi_child["family"]!="f05":require("PR68_CASE\t" not in raw,"F05 marker outside its partition")
         namespace = None
-        if p18 is not None and ffi_child is None:
+        if p18 is not None and (ffi_child is None or security_partitioned_image(Path(context["cwd"]),image)):
             retained = record.get("p18_namespace", {})
             namespace = _p18_namespace(scratch, name, image, context, nonce,
                                        expected_command, p18, driver_pid=retained.get("driver_pid"))
             namespace["outputs"] = _p18_outputs(namespace["environment"], text(record["log"]["path"]),
-                discovered, [image], context, record, driver_pid=namespace["driver_pid"])
+                selected_ids, [image], context, record, driver_pid=namespace["driver_pid"])
             require(same(record.get("p18_namespace"), namespace), "P18 normal namespace/proof changed")
             require(same(read(Path(scratch) / (name + ".json")), record), "P18 normal execution record changed")
         else:
@@ -818,7 +846,7 @@ def _normal_final(proof):
     """Rebind sealed observations after other source/artifact/parent reads."""
     for index, row in enumerate(proof["normal_observations"]):
         require(same(row["binary"], binding(row["binary"]["path"])), "Late normal image changed")
-        if row.get("variant")==FFI_NORMAL_VARIANT:
+        if row.get("variant") in (FFI_NORMAL_VARIANT,SECURITY_NORMAL_VARIANT):
             _,observed=ffi_partition_observation(Path(proof["context"]["cwd"]),proof["images"][index],proof["discovery"][index],proof["normal"][index],index,
                 Path(proof["scratch"]),proof["driver_nonce"],proof["context"],proof["p18"])
             require(same(row,observed),"Late FFI partition observation changed");continue
@@ -895,7 +923,7 @@ def rebuild(root, context, proof, target):
     require(same(proof["normal_observations"], normal_outputs), "Normal raw observation changed; reobservation required")
     normal_records=[]
     for index,(current_image,pair,normal) in enumerate(zip(images,proof["discovery"],proof["normal"])):
-        if ffi_partitioned_image(root,current_image):
+        if partitioned_image(root,current_image):
             normal_records.extend(row for _,row in ffi_partition_records(root,current_image,pair,normal,index,scratch,nonce,context))
         else:normal_records.append(normal)
     commands = [r for pair in proof["discovery"] for r in pair.values()] + normal_records + list(proof["parents"].values())
@@ -973,7 +1001,7 @@ def qualify(root, record, expected_argv, run_id, source_sha256, target, proof_pa
         if name.startswith("normal-"):
             pair=discovery[normal_phase_index(name)]
             ids=normal_ids if normal_ids is not None else parse_discovery(text(pair["all"]["log"]["path"]))
-        if p18 is not None and name.startswith("normal-") and partition_binding is None:
+        if p18 is not None and name.startswith("normal-") and (partition_binding is None or security_partitioned_image(root,bound_image)):
             namespace = _p18_namespace(scratch, name, bound_image, context, nonce, argv, p18, create=True)
             invocation_env.update(namespace["environment"])
         f05_namespace = None
@@ -1035,7 +1063,7 @@ def qualify(root, record, expected_argv, run_id, source_sha256, target, proof_pa
         discovery.append({"all": invoke("discovery-all-" + str(i), [binary, "--list", "--format", "terse"], img),
                           "ignored": invoke("discovery-ignored-" + str(i), [binary, "--ignored", "--list", "--format", "terse"], img)})
     owned_ids, _ = discovery_observation(images, image, discovery, scratch, nonce, context)
-    normals = [run_ffi_partitions(root,img,discovery[i],i,scratch,nonce,context,invoke) if ffi_partitioned_image(root,img) else
+    normals = [run_ffi_partitions(root,img,discovery[i],i,scratch,nonce,context,invoke,p18) if partitioned_image(root,img) else
                invoke("normal-" + str(i), normal_command(img, parse_discovery(text(discovery[i]["all"]["log"]["path"]))), img)
                for i, img in enumerate(images)]
     _, normal_outputs = normal_observation(images, discovery, normals, scratch, nonce, context, p18)

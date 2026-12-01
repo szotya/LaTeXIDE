@@ -1790,3 +1790,6 @@ PR272 current fixture follow-up: run46728980092 is retainedFAIL with Windows312P
 
 
 PR272 inert hook isolation: run46731190197 retained its Windows P02-planERROR; no actual native acceptance follows from that plan. The maintained P02 verifier-hook test now isolates only P02 requirements instead of admitting unrelated native P03 prerequisites on a foreign host. Targeted host/foreign unit2PASS, separate real lifecycle/progress catalog metadata2PASS, source-hash injection1EXPECTED_REFUSAL; product/compiler/CABI children0. Actual verify.py/p03_ci.py and all native catalog/selection/hash/mode/assertion guards remain unchanged; current full hosted CI is required.
+
+
+PR272 security normal replay: retain8c8fa1d0/run46733619728 timeout and allUNRUN downstream gates. Split only the exact security_policy_contract image into deterministic disjoint groups of at most16 discovered methods; all groups must pass and their union must equal discovery. A separate version rejects cross-role envelopes and wrong parent/source/timeout, while TeX/PDF records remain bound to each actual child selection and namespace. This CI-only correction changes no Rust/runtime/oracle/timeout/skip and needs new exact-HEAD hosted evidence.
