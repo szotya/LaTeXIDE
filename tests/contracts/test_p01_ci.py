@@ -160,12 +160,16 @@ class Model:
                 text+=self.p18_outputs(self.env,image_role,row['binary'],6101+list(self.p18_images).index(image_role),child_pid)
                 text+=f'test result: ok. {len(row["ids"])} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n'
         elif name.startswith('normal-'):
+            if self.env and role=='security-policy':
+                self.a.require(all(k in env for k in self.a.P18_ENV),
+                    'Controlled generation fixture roots absent')
             full_ids=(self.p18_images[role]['ids'] if role else [n for n in self.all_ids+self.extra_ids if n not in self.a.EXCLUDED])
             ids=[n for n in full_ids if n in argv] if '--exact' in argv else full_ids
             text='running '+str(len(ids))+' tests\n'+''.join('test '+n+' ... ok\n' for n in ids)
             if self.env and 'LATEXIDE_P18_PHASE2_ROOT' in env:
                 self.normal_envs.append(dict(env))
-                if role:text+=self.p18_outputs(env,role,Path(argv[0]),child_pid,os.getpid())
+                if role and set(module('p18_ci').IMAGE_METHODS[role]['methods'].values()).issubset(ids):
+                    text+=self.p18_outputs(env,role,Path(argv[0]),child_pid,os.getpid())
             filtered=(0 if role else 4)+len(full_ids)-len(ids)
             text+=f'test result: ok. {len(ids)} passed; 0 failed; 0 ignored; 0 measured; {filtered} filtered out;\n'
         elif name.startswith('discovery'):
@@ -386,7 +390,13 @@ class P01NamespaceTests(unittest.TestCase):
         m=Model(self);m.enable_p18();m.ensure_record()
         original={p:hashlib.sha256(p.read_bytes()).hexdigest() for p in m.root.glob('cargo-phase*/artifacts/**/*') if p.is_file()}
         p=m.capture();m.validate()
-        self.assertEqual(len(m.normal_envs),3)
+        # Literal model roles: ordinary carrier, Core, security P18 pair and
+        # security controlled-fixture-only child. Every original role remains.
+        self.assertEqual(len(m.normal_envs),4)
+        self.assertEqual([Path(env['LATEXIDE_P18_PHASE2_ROOT']).parent.name for env in m.normal_envs],
+            ['p18-normal-0','p18-normal-1','p18-normal-2-p000','p18-normal-2-p001'])
+        self.assertEqual([row['family'] for row in p['normal'][2]['plan']],
+            ['security-p18','security-methods-0'])
         for env in m.normal_envs:
             self.assertNotEqual(env['LATEXIDE_P18_TEX_RUN'],m.env['LATEXIDE_P18_TEX_RUN'])
             for phase in (2,3):
@@ -1517,5 +1527,21 @@ class FFIPartitionEndToEndTests(unittest.TestCase):
         envelope["records"][0]=m.a.binding(path)
         with self.assertRaises(ValueError):m.validate(proof)
 
+
+
+    def test_security_fixture_only_namespace_keeps_roots_and_refuses_tex_proof(self):
+        m=Model(self);m.enable_p18()
+        m.p18_images["security-policy"]["ids"]=sorted(m.p18_images["security-policy"]["ids"]+
+            [f"security_extra::method_{i:03}" for i in range(40)])
+        p=m.capture();m.validate()
+        index=next(i for i,img in enumerate(p["images"]) if img["target"]=="security_policy_contract")
+        envelope=p["normal"][index];ref=envelope["records"][1];path=Path(ref["path"]);row=m.a.read(path)
+        self.assertEqual(row["p18_namespace"]["outputs"],{})
+        self.assertTrue(all(k in row["p18_namespace"]["environment"] for k in m.a.P18_ENV))
+        log=Path(row["log"]["path"]);log.write_text(log.read_text()+"P18_PHASE2_TEX_IDENTITY=foreign\n")
+        row["log"]["sha256"]=hashlib.sha256(log.read_bytes()).hexdigest()
+        path.write_text(json.dumps(row));path.chmod(0o600);envelope["records"][1]=m.a.binding(path)
+        with self.assertRaisesRegex(ValueError,"Unbound P18 output in FFI partition|Unexpected P18 output from fixture-only child"):
+            m.validate(p)
 
 if __name__=='__main__':unittest.main()

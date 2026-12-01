@@ -502,12 +502,23 @@ def p18_cargo_environment(env, context, command):
     return _p18_module().cargo_environment(env, context, command)
 
 
-def _p18_outputs(env, raw, ids, images, context, execution=None, *, cargo=False, driver_pid=None):
+def _p18_outputs(env, raw, ids, images, context, execution=None, *, cargo=False, driver_pid=None, fixture_only=False):
     """Seal only predeclared image/method runs;never select paths from observed markers."""
     p18 = _p18_module()
     require(env["LATEXIDE_P18_SOURCE_SHA256"] == context["source_sha256"] and
             env["LATEXIDE_P18_VERIFICATION_RUN_ID"] == context["verification_run_id"],
             "P18 source/run context changed")
+    if fixture_only:
+        require(not cargo and set(p18.image_roles(context["cwd"],images,binding))=={"security-policy"},
+                "Unknown P18 fixture-only image role")
+        known={method for spec in p18.IMAGE_METHODS.values() for method in spec["methods"].values()}
+        require(not set(ids).intersection(known), "Required TeX method cannot use fixture-only admission")
+        require(not re.search(r"P18_PHASE[23]_TEX_(?:ARTIFACTS|IDENTITY)=",raw),
+                "Unexpected P18 output from fixture-only child")
+        require(type(execution.get("child_pid")) is int and execution["child_pid"]>0 and
+                type(driver_pid) is int and execution.get("parent_pid")==driver_pid,
+                "P18 fixture-only direct child/parent changed")
+        return {}
     runs = p18.validate_fixture_runs(context["cwd"], env, raw, ids, images,
         cargo_parent=context.get("p18_cargo_pid") if cargo else None,
         child_pid=None if cargo else execution.get("child_pid"),
@@ -622,12 +633,13 @@ def normal_observation(images, discoveries, records, scratch, nonce, context, p1
             if ffi_child["family"]!="p02":require(not re.search(r"P02_(?:RUNTIME|WORKSPACE)_FIXTURE ",raw),"P02 marker outside its partition")
             if ffi_child["family"]!="f05":require("PR68_CASE\t" not in raw,"F05 marker outside its partition")
         namespace = None
-        if p18 is not None and (ffi_child is None or ffi_child["family"]=="security-p18"):
+        if p18 is not None and (ffi_child is None or security_partitioned_image(Path(context["cwd"]),image)):
             retained = record.get("p18_namespace", {})
             namespace = _p18_namespace(scratch, name, image, context, nonce,
                                        expected_command, p18, driver_pid=retained.get("driver_pid"))
             namespace["outputs"] = _p18_outputs(namespace["environment"], text(record["log"]["path"]),
-                selected_ids, [image], context, record, driver_pid=namespace["driver_pid"])
+                selected_ids, [image], context, record, driver_pid=namespace["driver_pid"],
+                fixture_only=ffi_child is not None and ffi_child["family"]!="security-p18")
             require(same(record.get("p18_namespace"), namespace), "P18 normal namespace/proof changed")
             require(same(read(Path(scratch) / (name + ".json")), record), "P18 normal execution record changed")
         else:
@@ -1004,13 +1016,10 @@ def qualify(root, record, expected_argv, run_id, source_sha256, target, proof_pa
     def invoke(name, argv, bound_image, timeout=10, *, normal_ids=None, partition_binding=None):
         invocation_env = dict(clean)
         namespace = None
-        if (partition_binding is not None and security_partitioned_image(root,bound_image)
-                and partition_binding["family"]!="security-p18"):
-            for key in P18_ENV:invocation_env.pop(key,None)
         if name.startswith("normal-"):
             pair=discovery[normal_phase_index(name)]
             ids=normal_ids if normal_ids is not None else parse_discovery(text(pair["all"]["log"]["path"]))
-        if p18 is not None and name.startswith("normal-") and (partition_binding is None or partition_binding["family"]=="security-p18"):
+        if p18 is not None and name.startswith("normal-") and (partition_binding is None or security_partitioned_image(root,bound_image)):
             namespace = _p18_namespace(scratch, name, bound_image, context, nonce, argv, p18, create=True)
             invocation_env.update(namespace["environment"])
         f05_namespace = None
@@ -1040,7 +1049,8 @@ def qualify(root, record, expected_argv, run_id, source_sha256, target, proof_pa
             try:
                 namespace["outputs"] = _p18_outputs(namespace["environment"], text(result["log"]["path"]),
                     ids,
-                    [bound_image], context, result, driver_pid=namespace["driver_pid"])
+                    [bound_image], context, result, driver_pid=namespace["driver_pid"],
+                    fixture_only=partition_binding is not None and partition_binding["family"]!="security-p18")
             except (OSError, ValueError) as error:
                 result["p18_namespace_error"] = str(error)
             result["p18_namespace"] = namespace

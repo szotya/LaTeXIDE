@@ -1796,3 +1796,6 @@ PR272 security normal replay: retain8c8fa1d0/run46733619728 timeout and allUNRUN
 
 
 PR272 retain56c08cc8/run46736472209 P18-selectionFAIL and downstreamUNRUN. The CI plan now keeps the two source-declared P18 methods together, preserving the existing full-pair reader rather than relaxing it for partial children. A larger44-method inert fixture supplies a real RED→GREEN executor/reader regression; non-P18 partitions must have neither inherited P18 environment nor P18 output markers. All child10s, completeness/source/image/parent/nonce and normal Main6 guards remain; Rust and local native delta0.
+
+
+PR272 retain5c327f53/run46738450844 partialFAIL and downstreamUNRUN. Source inspection identifies that ordinary generation controls require LATEXIDE_P18_PHASE3_ROOT too. A larger inert fixture reproduces the omitted-root refusal before the adapter correction. Each security partition now owns private fixture roots; non-TeX partitions admit no TeX identities/outputs and their exact method selection, actual child/parent and image are checked. The P18 full-pair consumer remains byte-identical; no product/oracle/timeout/skip change. Current hosted qualification remains required.

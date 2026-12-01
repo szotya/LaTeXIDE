@@ -251,3 +251,6 @@ A whole direct test image can exceed its finite child deadline even when Cargo p
 
 
 When an existing reader binds an image-level method family atomically, deterministic partitioning must keep that family together. For security-policy replay, derive the execution/generation pair from the maintained P18 catalog and admit one dedicated security-p18 child. Other children retain exact disjoint discovery coverage and reject TeX markers without a namespace. A fixture larger than the partition size must exercise this composition boundary; do not infer it from a small all-in-one model.
+
+
+Keep controlled fixture prerequisites distinct from positive compiler evidence. Synthetic generation controls also need their own Phase3 root even when the real-TeX methods are not selected. Give each admitted security child a private source/image/command/parent/nonce-bound namespace. Fixture-only children must reject TeX method IDs and TeX proof markers and contribute zero TeX observations; the dedicated complete P18 pair retains the strict normal compiler/PDF reader.
