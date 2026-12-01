@@ -415,19 +415,10 @@ class P02VerifierHooks(unittest.TestCase):
                     actual = original_mode(path)
                     return 0o644 if Path(path).suffix == ".rs" and actual == 0o666 else actual
                 boundary = patch.object(v.p01_ci, "_mode", virtual_mac_source_mode) if os.name == "nt" and platform == "darwin" else nullcontext()
-                original_p03_pin = v.p03_ci.pin
-                def virtual_mac_p03_source_pin(path):
-                    row = original_p03_pin(path)
-                    names = {v.p03_ci.RUNNER, v.p03_ci.CONSUMER,
-                             v.p03_ci.PROGRESS_RUNNER, v.p03_ci.PROGRESS_CONSUMER}
-                    # Descriptor and pathname mode representations differ on Windows.
-                    # These four inert Mac-plan facts are explicitly POSIX 0644;
-                    # size/hash and production source admission remain unchanged.
-                    if Path(path).relative_to(ROOT).as_posix() in names:
-                        return {**row, "mode": 0o644}
-                    return row
-                p03_boundary = patch.object(v.p03_ci, "pin", virtual_mac_p03_source_pin) if os.name == "nt" and platform == "darwin" else nullcontext()
-                with boundary, p03_boundary:
+                # This unit proves P02's plan/proof hook, not native P03 admission.
+                # P03's real catalog is independently required by the actual Mac
+                # pipeline and its own reader tests; this fixture has no C ABI proof.
+                with boundary, patch.object(v.p03_ci, "catalog", return_value=None):
                     steps = v.build_steps(ROOT, args, platform, machine)
                 rust = next(step for step in steps if step["name"] == "rust-workspace")
                 clean = next(step for step in steps if step["name"] == "runtime-clean")

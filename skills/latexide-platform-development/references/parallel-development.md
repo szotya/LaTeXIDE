@@ -242,3 +242,6 @@ Keep lexical aliases in explicit alias regressions and resolve only the image-di
 
 
 For private Session fixture qualification, explicitly declare the owned verifier child process creation mask before launch; the maintained hosted Mac context uses0077. A successful strict own-socket assertion under this context does not qualify every caller umask. Keep live/global process settings untouched and preserve the mode assertion. Windows inert Mac-plan source facts declare canonical0644 for the exact four source paths while hash/size remain actual; do not infer POSIX mode from a Windows read-only descriptor.
+
+
+Keep an inert component hook test within its named component. A P02-only cross-platform plan has no native P03 witness: isolate that dependency in the unit fixture, and separately test the real P03 catalog and stale-source refusal. The actual Mac standard pipeline must still admit the real P03 catalog and execute its required normal C ABI steps; a unit seam is never native acceptance.
