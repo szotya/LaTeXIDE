@@ -1,7 +1,7 @@
 """Caller-bound P00 main-admission fixtures for maintained macOS verification.
 
 Ordinary admission consumes the caller's retained normal-FFI witness and never
-authenticates a Session or changes selection. The explicit hosted CI producer
+authenticates a Session or changes selection. The explicit hosted CI and caller-pinned local producers
 below builds the witness under the caller's Git HEAD and pinned toolchain.
 """
 from __future__ import annotations
@@ -341,6 +341,19 @@ def review_presence_observation(root, record, proof, parse_outcomes, parse_disco
     return {'image':image,'methods':list(REVIEW_METHODS),'unique_methods':5,
             'discovery':pair,'normal_log':normal['log'],'cargo_log':record['log']}
 
+def partition_main_record(root,proof,index):
+    require(type(proof.get('schema')) is int and proof['schema']==4,'P00 current partition proof schema')
+    import importlib.util
+    spec=importlib.util.spec_from_file_location('p00_partition_p01',Path(__file__).with_name('p01_ci.py'))
+    p01=importlib.util.module_from_spec(spec);spec.loader.exec_module(p01)
+    image=proof['images'][index];scratch=Path(proof['scratch']);context=proof['context']
+    rows=p01.ffi_partition_records(root,image,proof['discovery'][index],proof['normal'][index],index,scratch,proof['driver_nonce'],context)
+    _,observed=p01.ffi_partition_observation(root,image,proof['discovery'][index],proof['normal'][index],index,scratch,proof['driver_nonce'],context,proof['p18'])
+    require(observed==proof['normal_observations'][index],'P00 partition observation changed')
+    main=catalog(root)['methods'];selected=[row for group,row in rows if group['family']=='main6' and Counter(group['methods'])==Counter(main)]
+    require(len(selected)==1,'P00 missing/duplicate complete Main6 child')
+    return selected[0]
+
 def qualify(root, record, p01_proof, context, parse_outcomes, parse_discovery):
     ctx=read(bound(context['binding'])['path'])
     require(witness(root,ctx['witness']['receipt']['path'],ctx['source_sha256'])==ctx['witness'],
@@ -356,7 +369,7 @@ def qualify(root, record, p01_proof, context, parse_outcomes, parse_discovery):
     matches=[(i,x) for i,x in enumerate(images) if x['target']=='latexide_ffi' and Path(x['src_path']).resolve()==Path(root).resolve()/'crates/latexide-ffi/src/lib.rs']
     require(len(matches)==1,'P00 missing/duplicate emitted FFI image')
     i,image=matches[0];require(image['fresh'] is False,'P00 stale compiled unit image')
-    normal=proof['normal'][i];cat=catalog(root)
+    normal=partition_main_record(root,proof,i);cat=catalog(root)
     raw=Path(bound(normal['log'])['path']).read_text()
     events=[(name,status) for name,status in parse_outcomes(raw)['events'] if name.startswith(PREFIX)]
     require(Counter(events)==Counter((name,'ok') for name in cat['methods']), 'P00 unknownskip/missing named outcome')
@@ -466,9 +479,58 @@ def _ci_compiler_diagnostics(stdout, limit=65536):
         if remaining==0:break
     return b''.join(rendered)
 
+def _local_normal_admission(path, expected_sha, root, destination=None, env_file=None, check_parent=True):
+    """Explicit local caller authority; never impersonates a hosted Actions run."""
+    path=Path(path);before=binding(path)
+    require(re.fullmatch('[0-9a-f]{64}',expected_sha) is not None and
+            before['sha256']==expected_sha, 'P00 local admission hash')
+    data=read(path)
+    require(type(data) is dict and set(data)=={
+        'schema','purpose','owner_root','source_root','destination','environment_file',
+        'caller_pid','nonce','head','tools','entrypoint'}, 'P00 local admission shape')
+    require(sys.platform=='darwin' and os.environ.get('GITHUB_ACTIONS')!='true' and
+            data['schema']=='p00-local-normal-admission-v1' and
+            data['purpose']=='normal-ffi-witness-only', 'P00 local admission origin')
+    owner=Path(data['owner_root']['path'])
+    require(private(owner,True)==data['owner_root'] and path.is_relative_to(owner),
+            'P00 local owner identity')
+    root=Path(root).resolve(strict=True)
+    require(str(root)==data['source_root'] and root.is_relative_to(owner), 'P00 local source scope')
+    private(root,True)
+    for key in ('destination','environment_file'):
+        p=Path(data[key])
+        require(p.is_absolute() and p.is_relative_to(owner) and
+                p.parent.resolve(strict=True)==p.parent and not p.is_symlink(), 'P00 local output scope')
+    require(destination is None or str(destination)==data['destination'], 'P00 local destination')
+    require(env_file is None or str(env_file)==data['environment_file'], 'P00 local environment file')
+    require(type(data['caller_pid']) is int and data['caller_pid']>0 and
+            (not check_parent or data['caller_pid']==os.getppid()), 'P00 local exact parent')
+    require(type(data['nonce']) is str and re.fullmatch('[0-9a-f]{64}',data['nonce']) is not None and
+            type(data['head']) is str and re.fullmatch('[0-9a-f]{40}',data['head']) is not None,
+            'P00 local nonce/HEAD')
+    require(type(data['tools']) is dict and set(data['tools'])=={'cargo','rustc'}, 'P00 local tool roles')
+    for role,row in data['tools'].items():
+        bound(row);p=Path(row['path'])
+        require(p.is_absolute() and p.resolve(strict=True)==p and p.name==role and row['mode']==0o755,
+                'P00 local canonical executable')
+    bound(data['entrypoint'])
+    require(data['entrypoint']==binding(Path(__file__).resolve()), 'P00 local entrypoint')
+    require(binding(path)==before, 'P00 local admission changed')
+    return data
+
 def _ci_record_rustc(argv):
     import subprocess,time,uuid
-    require(os.environ.get('GITHUB_ACTIONS')=='true' and len(argv)>1,'P00 CI wrapper caller')
+    require(len(argv)>1,'P00 CI wrapper argc')
+    local_path=os.environ.get('P00_LOCAL_NORMAL_ADMISSION')
+    local_sha=os.environ.get('P00_LOCAL_NORMAL_ADMISSION_SHA256')
+    require(bool(local_path)==bool(local_sha),'P00 partial local wrapper authority')
+    if local_path:
+        local=_local_normal_admission(local_path,local_sha,Path(os.environ['P00_LOCAL_NORMAL_SOURCE_ROOT']),check_parent=False)
+        require(str(Path(argv[0]).resolve(strict=True))==local['tools']['rustc']['path'] and
+                Path(os.environ['P00_CI_NORMAL_RECORDS'])==Path(local['destination'])/'compiler',
+                'P00 local wrapper tool/output scope')
+    else:
+        require(os.environ.get('GITHUB_ACTIONS')=='true','P00 CI wrapper caller')
     directory=Path(os.environ['P00_CI_NORMAL_RECORDS']);private(directory,True)
     tool=Path(argv[0]).resolve(strict=True)
     require(str(tool)==os.environ['P00_CI_REAL_RUSTC'],'P00 CI actual rustc locator')
@@ -492,24 +554,30 @@ def _ci_record_rustc(argv):
     sys.stderr.buffer.write(stderr);sys.stderr.buffer.flush()
     raise SystemExit(child.returncode)
 
-def _ci_prepare_normal(root, destination, github_env):
+def _ci_prepare_normal(root, destination, github_env, local_admission=None):
     import importlib.util,subprocess,time,signal
-    require(sys.platform=='darwin' and os.environ.get('GITHUB_ACTIONS')=='true',
-            'P00 normal build is an explicit hosted macOS CI entry')
+    local=(_local_normal_admission(*local_admission,root,destination,github_env)
+           if local_admission is not None else None)
+    if local is None:
+        require(sys.platform=='darwin' and os.environ.get('GITHUB_ACTIONS')=='true',
+                'P00 normal build is an explicit hosted macOS CI entry')
     root=Path(root).resolve(strict=True);destination=Path(destination)
     require(destination.is_absolute() and destination.parent.resolve(strict=True)==destination.parent
             and not destination.exists(),'P00 CI fresh canonical destination')
     require(not os.environ.get('RUSTC_WORKSPACE_WRAPPER') and not os.environ.get('RUSTC_WRAPPER')
             and not os.environ.get('RUSTC_BOOTSTRAP'),'P00 CI unknown compiler wrapper/bootstrap')
-    require(Path(os.environ['GITHUB_WORKSPACE']).resolve()==root,'P00 CI caller workspace')
+    if local is None:
+        require(Path(os.environ['GITHUB_WORKSPACE']).resolve()==root,'P00 CI caller workspace')
     os.umask(0o077);destination.mkdir(mode=0o700);private(destination,True)
     module=root/'integration/registry/verify.py'
     spec=importlib.util.spec_from_file_location('p00_ci_verify',module)
     verify=importlib.util.module_from_spec(spec);spec.loader.exec_module(verify)
-    expected_head=os.environ['GITHUB_SHA'];before,modes,eol=_ci_git_source(root,verify,expected_head)
+    expected_head=local['head'] if local is not None else os.environ['GITHUB_SHA']
+    before,modes,eol=_ci_git_source(root,verify,expected_head)
     tools={}
     for name in ['cargo','rustc']:
-        value=subprocess.check_output(['rustup','which','--toolchain','1.99.1',name],text=True,timeout=30).strip()
+        value=(local['tools'][name]['path'] if local is not None else
+               subprocess.check_output(['rustup','which','--toolchain','1.99.1',name],text=True,timeout=30).strip())
         tools[name]=Path(value).resolve(strict=True);binding(tools[name])
     records=destination/'compiler';records.mkdir(mode=0o700);wrapper=destination/'rustc-wrapper'
     wrapper.write_text('#!'+sys.executable+'\nimport runpy,sys\nsys.argv=['+repr(str(Path(__file__).resolve()))+
@@ -518,7 +586,10 @@ def _ci_prepare_normal(root, destination, github_env):
     target=destination/'target';env=dict(os.environ);env.update(RUSTC_WRAPPER=str(wrapper),
             RUSTC=str(tools['rustc']),P00_CI_REAL_RUSTC=str(tools['rustc']),P00_CI_NORMAL_RECORDS=str(records),
             CARGO_BUILD_JOBS='1',CARGO_INCREMENTAL='0')
-    argv=[str(tools['cargo']),'build','-p','latexide-ffi','--locked','--jobs','1',
+    if local is not None:
+        env.update(P00_LOCAL_NORMAL_ADMISSION=str(local_admission[0]),P00_LOCAL_NORMAL_SOURCE_ROOT=str(root),
+                   P00_LOCAL_NORMAL_ADMISSION_SHA256=local_admission[1],CARGO_NET_OFFLINE='true')
+    argv=[str(tools['cargo']),'build','-p','latexide-ffi','--locked',*(['--offline'] if local is not None else []),'--jobs','1',
           '--target-dir',str(target),'--message-format','json']
     start=time.monotonic();child=subprocess.Popen(argv,cwd=root,env=env,stdout=subprocess.PIPE,
                                                 stderr=subprocess.PIPE,start_new_session=True)
@@ -568,6 +639,10 @@ def _ci_prepare_normal(root, destination, github_env):
           'Core_extern_compiled_path':str(extern_path),'Core_extern_binding':external,
           'normal_cfg_test':False,'fresh_target':True,'cargo_exit':0,'caller_Git_HEAD':expected_head,
           'checkout_EOL':eol,'normal_build_result':binding(destination/'Cargo-result.json')}
+    data['producer_origin']='local-manual' if local is not None else 'hosted-ci'
+    if local is not None:
+        _local_normal_admission(*local_admission,root,destination,github_env)
+        data['local_admission']=binding(Path(local_admission[0]))
     receipt=destination/'receipt.json';write(receipt,data);witness(root,receipt,before['sha256'])
     with Path(github_env).open('a',encoding='utf-8') as f:f.write(WITNESS_ENV+'='+str(receipt)+'\n')
     print(json.dumps({'status':'PASS_NORMAL_FFI_WITNESS','source_sha256':before['sha256'],
@@ -577,6 +652,10 @@ if __name__=='__main__':
     if sys.argv[1:2]==['--ci-normal-witness']:
         require(len(sys.argv)==5,'P00 CI normal argc')
         _ci_prepare_normal(Path(sys.argv[2]),Path(sys.argv[3]),Path(sys.argv[4]))
+    elif sys.argv[1:2]==['--local-normal-witness']:
+        require(len(sys.argv)==7,'P00 local normal argc')
+        _ci_prepare_normal(Path(sys.argv[2]),Path(sys.argv[3]),Path(sys.argv[4]),
+                           (Path(sys.argv[5]),sys.argv[6]))
     elif sys.argv[1:2]==['--record-normal-rustc']:
         _ci_record_rustc(sys.argv[2:])
     else:

@@ -292,8 +292,13 @@ class F05Model(Model):
             if verifier:test.enterContext(patch.object(verifier.evidence.p01_ci,'_mode',side_effect=binary_mode))
         pins={}
         for name in self.a.F05_PATHS:
-            p=self.root/name;p.parent.mkdir(parents=True,exist_ok=True);p.write_bytes((ROOT/name).read_bytes())
-            row=self.a.binding(p);pins[name]={k:row[k] for k in ('sha256','bytes','mode')}
+            p=self.root/name;p.parent.mkdir(parents=True,exist_ok=True)
+            # This F05-only process model is opaque data, never compiled. Do not
+            # import a dangling real Main6 registration into that declared model.
+            payload=(b"INERT F05-ONLY SOURCE MODEL; NO MAIN6 PROVIDER; NEVER COMPILED\n"
+                     if name=="crates/latexide-ffi/src/runtime.rs" else (ROOT/name).read_bytes())
+            p.write_bytes(payload);p.chmod(0o600 if os.name=="posix" else 0o666)
+            pins[name]={"sha256":hashlib.sha256(payload).hexdigest(),"bytes":len(payload),"mode":0o600 if os.name=="posix" else 0o666}
         test.enterContext(patch.object(self.a,'F05_SOURCE_PINS',pins))
         if verifier:test.enterContext(patch.object(verifier.evidence.p01_ci,'F05_SOURCE_PINS',pins))
         self.f05_ids=sorted(self.a.f05_methods(self.root))
@@ -687,6 +692,11 @@ class P01CiTests(unittest.TestCase):
         with self.assertRaises(ValueError):m.a.catalog(m.root)
 
     def test_main_mac_include_ignored_serial_selection_is_preserved(self):
+        a=module('p01_ci')
+        for child, image_role in [('normal-7-p002','normal-7'),('normal-0-p000','normal-0'),('normal-7','normal-7')]:
+            with self.subTest(child=child):self.assertEqual(a.normal_image_phase(child),image_role)
+        for child in ('normal-07-p002','normal-7-p00','normal-7-unknown','selected-7-p002'):
+            with self.subTest(child=child),self.assertRaises(ValueError):a.normal_image_phase(child)
         v=module('verify')
         with retained_directory() as d:
             root=Path(d);args=SimpleNamespace(profile='shared',run_dir=root/'.local/run',cargo_executable=None,offline=True,native_schema=False)
@@ -1082,14 +1092,27 @@ class CombinedIntegrationTests(unittest.TestCase):
 
 
 class F05RegistrationTests(unittest.TestCase):
+    def partition_child(self,model,proof):
+        envelope=proof["normal"][-1]
+        self.assertEqual(envelope["variant"],model.a.FFI_NORMAL_VARIANT)
+        self.assertEqual(len(envelope["plan"]),1)
+        self.assertEqual(envelope["plan"][0]["family"],"f05")
+        reference=envelope["records"][0];path=Path(reference["path"])
+        return path,model.a.read(path)
+
+    def seal_partition_child(self,model,proof,path,record):
+        path.write_text(json.dumps(record));path.chmod(0o600)
+        proof["normal"][-1]["records"][0]=model.a.binding(path)
+
     def test_normal_process_failure_precedes_namespace_revalidation(self):
         # Synthetic records only: no Rust image or real process is executed.
         for status, exit_code, timed_out in [("timed_out", -9, True), ("failed", 1, False)]:
             with self.subTest(status=status):
                 model=F05Model(self);proof=model.capture()
-                record=proof["normal"][-1];self.assertEqual(record["name"],"normal-1")
+                path,record=self.partition_child(model,proof);self.assertEqual(record["name"],"normal-1-p000")
                 record.update(status=status,exit_code=exit_code,timed_out=timed_out)
                 record["f05_namespace"].pop("inventory")
+                self.seal_partition_child(model,proof,path,record)
                 with patch.object(model.a,"f05_observe",side_effect=ValueError("Missing/unknown F05 namespace proof")) as observe:
                     with self.assertRaisesRegex(ValueError,r"normal-1.*status=.*"+status+r".*exit_code="+str(exit_code)+r".*timed_out="+str(timed_out)) as caught:
                         model.a.normal_observation(proof["images"],proof["discovery"],proof["normal"],
@@ -1098,9 +1121,10 @@ class F05RegistrationTests(unittest.TestCase):
                     observe.assert_not_called()
 
     def test_normal_capture_failure_keeps_original_cause(self):
-        model=F05Model(self);proof=model.capture();record=proof["normal"][-1]
+        model=F05Model(self);proof=model.capture();path,record=self.partition_child(model,proof)
         record["f05_namespace"].pop("inventory")
         record["f05_namespace_error"]="F05 inventory manifest quota"
+        self.seal_partition_child(model,proof,path,record)
         with patch.object(model.a,"f05_observe",side_effect=ValueError("Missing/unknown F05 namespace proof")) as observe:
             with self.assertRaisesRegex(ValueError,r"normal-1.*f05_namespace_error.*F05 inventory manifest quota"):
                 model.a.normal_observation(proof["images"],proof["discovery"],proof["normal"],
@@ -1243,10 +1267,11 @@ class F05RegistrationTests(unittest.TestCase):
         m=self.aliased_f05_model();proof=m.capture();q=m.validate()
         self.assertEqual((q['normal_methods'],q['parent_methods']),(27,2))
         self.assertTrue(proof['context']['f05_namespace']['inventory'])
-        f05=[r for r in proof['normal_observations'] if r.get('f05_namespace')]
+        f05=[r for r in proof['normal_observations'] if r.get('variant')==m.a.FFI_NORMAL_VARIANT]
         self.assertEqual(len(f05),1)
         self.assertEqual(len(f05[0]['method_ids']),26)
-        self.assertEqual(len(m.a.read(f05[0]['f05_namespace']['inventory']['path'])['negative_symlinks']),2)
+        _,child=self.partition_child(m,proof)
+        self.assertEqual(len(m.a.read(child['f05_namespace']['inventory']['path'])['negative_symlinks']),2)
         bad=json.loads(json.dumps(proof));bad['context']['f05_namespace']['environment']['P00_PR68_NONCE']='f'*64
         with self.assertRaises(ValueError):m.validate(bad)
 
@@ -1297,4 +1322,134 @@ class F05RegistrationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'Missing F05 Cargo namespace'):
             a.f05_validate_cargo(root,context)
 
+
+class FFIPartitionEndToEndTests(unittest.TestCase):
+    """Six inert fault families through the real producer, reader and admission.
+
+    Only the external Cargo/libtest process boundary and legacy opaque source
+    inputs are modeled. No Rust/compiler/Session process is launched.
+    """
+    def model(self):
+        m=Model(self);original=m.execute
+        binary=m.target/'debug/deps/latexide_ffi-abcdef0123456789'
+        binary.write_bytes(b'INERT FFI UNIT IMAGE, NEVER EXECUTED');binary.chmod(0o700)
+        if os.name=='nt':
+            actual_mode=m.a._mode
+            self.enterContext(patch.object(m.a,'_mode',side_effect=lambda p:0o700 if Path(p).resolve(strict=False)==binary.resolve() else actual_mode(p)))
+        source=m.root/'crates/latexide-ffi/src/lib.rs';source.parent.mkdir(parents=True,exist_ok=True)
+        source.write_bytes(b'INERT SOURCE ROLE ONLY; NOT RUST')
+        methods=[f'partition_contract::method_{i:03}' for i in range(40)]
+        def execute(name,argv,cwd,log,timeout,env=None):
+            if name=='rust-workspace':
+                row=original(name,argv,cwd,log,timeout,env)
+                artifact={'reason':'compiler-artifact','target':{'name':'latexide_ffi','src_path':str(source)},
+                    'profile':{'test':True},'fresh':False,'executable':str(binary)}
+                with Path(log).open('a',encoding='utf-8',newline='\n') as f:
+                    f.write(json.dumps(artifact)+'\nRunning unittests src/lib.rs (inert-FFI-image)\n')
+                    f.write('running 40 tests\n'+''.join('test '+n+' ... ok\n' for n in methods))
+                    f.write('test result: ok. 40 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n')
+                row['log']['sha256']=hashlib.sha256(Path(log).read_bytes()).hexdigest();return row
+            if Path(argv[0])!=binary:return original(name,argv,cwd,log,timeout,env)
+            m.calls.append((name,list(argv),timeout));log=Path(log)
+            if '--list' in argv:
+                selected=[] if '--ignored' in argv else methods
+                raw=''.join(n+': test\n' for n in selected)+f'\n{len(selected)} tests, 0 benchmarks\n'
+            else:
+                self.assertIn('--exact',argv);selected=[n for n in argv if n in methods]
+                raw=f'running {len(selected)} tests\n'+''.join('test '+n+' ... ok\n' for n in selected)
+                raw+=f'test result: ok. {len(selected)} passed; 0 failed; 0 ignored; 0 measured; {40-len(selected)} filtered out;\n'
+            log.write_text(raw,encoding='utf-8',newline='\n')
+            return {'name':name,'command':list(argv),'status':'passed','exit_code':0,'timed_out':False,
+                'duration_ms':1,'child_pid':9000+len(m.calls),'log':{'kind':'command_log','path':str(log),'sha256':hashlib.sha256(log.read_bytes()).hexdigest()}}
+        m.execute=execute;proof=m.capture();qualified=m.validate()
+        self.assertEqual(qualified['normal_methods'],41)
+        envelope=proof['normal'][1];self.assertEqual(envelope['variant'],m.a.FFI_NORMAL_VARIANT)
+        self.assertEqual([len(x['methods']) for x in envelope['plan']],[16,16,8])
+        self.assertEqual(sorted(n for x in envelope['plan'] for n in x['methods']),methods)
+        self.assertEqual(len([x for x in m.calls if x[0].startswith('normal-1-p')]),3)
+        self.assertTrue(all(timeout==10 for name,_,timeout in m.calls if name.startswith('normal-1-p')))
+        self.assertEqual(proof['schema'],4)
+        return m,proof
+
+    def child(self,m,p):
+        ref=p['normal'][1]['records'][0];path=Path(ref['path']);return path,json.loads(path.read_bytes())
+
+    def reseal_child(self,m,p,path,row):
+        path.write_text(json.dumps(row));path.chmod(0o600);p['normal'][1]['records'][0]=m.a.binding(path)
+
+    def refused(self,m,p):
+        calls=len(m.calls)
+        with self.assertRaises((ValueError,KeyError,FileNotFoundError)):m.validate(p)
+        self.assertEqual(len(m.calls),calls,'readback/refusal cannot launch another modeled process')
+
+    def test_PF01_exact_coverage_unknown_missing_duplicate_and_order(self):
+        import copy
+        m,original=self.model()
+        for fault in ('missing','duplicate','unknown','reordered','private-helper'):
+            p=copy.deepcopy(original);plan=p['normal'][1]['plan']
+            if fault=='missing':plan.pop()
+            elif fault=='duplicate':plan.append(copy.deepcopy(plan[0]))
+            elif fault=='unknown':plan[0]['methods'][0]='unknown_contract::injected'
+            elif fault=='reordered':plan.reverse()
+            else:plan[0]['methods'][0]=m.a.CHILDREN['durable']
+            with self.subTest(fault=fault):self.refused(m,p)
+
+    def test_PF02_source_image_compile_nonce_and_stale_artifact(self):
+        import copy
+        for fault in ('source','image','compile-nonce','stale-image'):
+            m,p=self.model();envelope=p['normal'][1]
+            if fault=='source':envelope['binding']['source_sha256']='0'*64
+            elif fault=='image':envelope['binding']['image']['sha256']='0'*64
+            elif fault=='compile-nonce':envelope['binding']['compile_binding']['nonce']='0'*32
+            else:p['images'][1]['fresh']=True
+            with self.subTest(fault=fault):self.refused(m,p)
+
+    def test_PF03_child_parent_nonce_and_cross_partition_binding(self):
+        for fault in ('parent','nonce','context-source','phase','family'):
+            m,p=self.model();path,row=self.child(m,p)
+            if fault=='parent':row['partition_binding']['driver_pid']+=1
+            elif fault=='nonce':row['partition_binding']['driver_nonce']='0'*64
+            elif fault=='context-source':row['context_binding']['source_sha256']='0'*64
+            elif fault=='phase':row['partition_binding']['phase']='normal-1-p999'
+            else:row['partition_binding']['family']='main6'
+            self.reseal_child(m,p,path,row)
+            with self.subTest(fault=fault):self.refused(m,p)
+
+    def test_PF04_raw_names_zero_missing_duplicate_unknown_and_ignored(self):
+        for fault in ('zero','missing','duplicate','unknown','ignored'):
+            m,p=self.model();path,row=self.child(m,p);log=Path(row['log']['path'])
+            methods=list(p['normal'][1]['plan'][0]['methods']);status='ok';ignored=0
+            if fault=='zero':methods=[]
+            elif fault=='missing':methods.pop()
+            elif fault=='duplicate':methods[0]=methods[1]
+            elif fault=='unknown':methods[0]='other_contract::same_count'
+            else:status='ignored';ignored=len(methods)
+            raw=f'running {len(methods)} tests\n'+''.join('test '+n+' ... '+status+'\n' for n in methods)
+            raw+=f'test result: ok. {len(methods)-ignored} passed; 0 failed; {ignored} ignored; 0 measured; {40-len(methods)} filtered out;\n'
+            log.write_text(raw);row['log']['sha256']=hashlib.sha256(log.read_bytes()).hexdigest();self.reseal_child(m,p,path,row)
+            with self.subTest(fault=fault):self.refused(m,p)
+
+    def test_PF05_exact_argv_record_body_path_mode_and_variant(self):
+        for fault in ('argv','body-hash','foreign-reference','mode','variant'):
+            m,p=self.model();path,row=self.child(m,p)
+            if fault=='argv':row['command']+=['--skip','partition_contract::method_000'];self.reseal_child(m,p,path,row)
+            elif fault=='body-hash':path.write_bytes(path.read_bytes()+b' ')
+            elif fault=='foreign-reference':p['normal'][1]['records'][0]['path']=str(m.root/'outside.json')
+            elif fault=='mode':path.chmod(0o644 if os.name=='posix' else 0o444);p['normal'][1]['records'][0]=m.a.binding(path)
+            else:p['normal'][1]['variant']='unregistered-partition-version'
+            with self.subTest(fault=fault):self.refused(m,p)
+
+    def test_PF06_actual_timeout_exit_duration_and_capture_refusal(self):
+        for fault in ('timeout','exit','duration','unrun','capture-error'):
+            m,p=self.model();path,row=self.child(m,p)
+            if fault=='timeout':row.update(status='timed_out',exit_code=-9,timed_out=True,duration_ms=10001)
+            elif fault=='exit':row.update(status='failed',exit_code=1)
+            elif fault=='duration':row['duration_ms']=10001
+            elif fault=='unrun':row.update(status='unrun',exit_code=None)
+            else:row['f05_namespace_error']='retained earlier capture failure'
+            self.reseal_child(m,p,path,row)
+            with self.subTest(fault=fault):self.refused(m,p)
+
+
 if __name__=='__main__':unittest.main()
+

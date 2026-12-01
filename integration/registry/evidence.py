@@ -9,6 +9,9 @@ _p01 = importlib.util.spec_from_file_location("latexide_p01_evidence", Path(__fi
 p01_ci = importlib.util.module_from_spec(_p01)
 _p01.loader.exec_module(p01_ci)
 p02_ci = p01_ci._p02_module()
+_p03 = importlib.util.spec_from_file_location("latexide_p03_evidence", Path(__file__).with_name("p03_ci.py"))
+p03_ci = importlib.util.module_from_spec(_p03)
+_p03.loader.exec_module(p03_ci)
 
 
 def read_json(path, limit=8 * 1024 * 1024):
@@ -226,6 +229,12 @@ def revalidate_report(root, report, current_source, expected_steps, artifact_roo
                         row["verification_run_id"], source, root / "target", row["rust_build_tool"],
                         p01_proof=output(step["p01_cohort"]["proof"]) if step.get("p01_cohort") else None)
                     p02_ci.registered_proof(qualification, row, output(step["p02_cohort"]["proof"]), output)
+                except (OSError, ValueError, KeyError, TypeError) as error:
+                    return result("stale_artifact", str(error))
+        for step, row in zip(expected_steps, records):
+            if step.get("p03_cohort"):
+                try:
+                    p03_ci.validate_result(root, output(step["p03_cohort"]["result"]), row["verification_run_id"], source)
                 except (OSError, ValueError, KeyError, TypeError) as error:
                     return result("stale_artifact", str(error))
         identities["selection"] = "current"

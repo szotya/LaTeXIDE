@@ -125,7 +125,8 @@ class MainFixtureContracts(unittest.TestCase):
             with mock.patch.object(p00,'read',side_effect=context_model), \
                  mock.patch.object(p00,'witness',return_value=ctx['witness'] if returned_witness is None else returned_witness), \
                  mock.patch.object(p00,'catalog',return_value=catalog), \
-                 mock.patch.object(p00,'observe_record',side_effect=observe_model):
+                 mock.patch.object(p00,'observe_record',side_effect=observe_model), \
+                 mock.patch.object(p00,'partition_main_record',side_effect=lambda root,body,index:body['normal'][index]):
                 return p00.qualify(ROOT,{'inert_role':'cargo','log':review['cargo_log'],
                     'status':'passed','exit_code':0,'timed_out':False},proof,context,parse_model,parser.parse_discovery)
         return proof,original,changed,qualify

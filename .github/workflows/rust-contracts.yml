@@ -86,6 +86,15 @@ jobs:
         shell: bash
         run: |
           python integration/registry/p00_main_fixture.py --ci-normal-witness "$GITHUB_WORKSPACE" "$RUNNER_TEMP/latexide-p00-normal" "$GITHUB_ENV"
+      - name: Bind explicit C ABI host prerequisites
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          clang="$(xcrun --find clang)"
+          echo "P03_CI_CLANG=$clang" >> "$GITHUB_ENV"
+          echo "P03_CI_SDK=$(xcrun --show-sdk-path)" >> "$GITHUB_ENV"
+          echo "P03_CI_CLANG_RESOURCE=$("$clang" -print-resource-dir)/include" >> "$GITHUB_ENV"
+          echo "P03_CI_MAIN_TREE=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_ENV"
       - name: Verify selected common and provider profile
         if: runner.os == 'macOS'
         shell: bash
