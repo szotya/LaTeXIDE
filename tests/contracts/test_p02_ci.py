@@ -420,7 +420,10 @@ class P02VerifierHooks(unittest.TestCase):
                     row = original_p03_pin(path)
                     names = {v.p03_ci.RUNNER, v.p03_ci.CONSUMER,
                              v.p03_ci.PROGRESS_RUNNER, v.p03_ci.PROGRESS_CONSUMER}
-                    if Path(path).relative_to(ROOT).as_posix() in names and row["mode"] == 0o666:
+                    # Descriptor and pathname mode representations differ on Windows.
+                    # These four inert Mac-plan facts are explicitly POSIX 0644;
+                    # size/hash and production source admission remain unchanged.
+                    if Path(path).relative_to(ROOT).as_posix() in names:
                         return {**row, "mode": 0o644}
                     return row
                 p03_boundary = patch.object(v.p03_ci, "pin", virtual_mac_p03_source_pin) if os.name == "nt" and platform == "darwin" else nullcontext()

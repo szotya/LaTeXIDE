@@ -239,3 +239,6 @@ PR272 retained-evidence and portable fixture procedure: canonicalize owned fixtu
 
 
 Keep lexical aliases in explicit alias regressions and resolve only the image-dispatch comparison. A pathname stat and an open-descriptor stat are distinct roles: preserve each role before/after, and require their shared device/inode/size without treating OS-specific field representation as replacement. The workspace-info v1 reply places protocol_version in Reply.result; the success oracle binds that exact integer field together with top-level ok:true. Cross-platform plan fixtures may model only named own source-mode facts, independently of unchanged production source/catalog admission.
+
+
+For private Session fixture qualification, explicitly declare the owned verifier child process creation mask before launch; the maintained hosted Mac context uses0077. A successful strict own-socket assertion under this context does not qualify every caller umask. Keep live/global process settings untouched and preserve the mode assertion. Windows inert Mac-plan source facts declare canonical0644 for the exact four source paths while hash/size remain actual; do not infer POSIX mode from a Windows read-only descriptor.

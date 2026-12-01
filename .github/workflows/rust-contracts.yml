@@ -113,7 +113,11 @@ jobs:
           LATEXIDE_P18_PHASE2_ROOT: ${{ runner.temp }}/latexide-p18-phase2
           LATEXIDE_P18_TEX_PREFIX: ${{ runner.temp }}/latexide-p18-toolchain/texlive
           LATEXIDE_P18_TEX_RUN: ci-${{ github.run_id }}-${{ github.run_attempt }}
-        run: python integration/registry/verify.py --profile integrated --cargo-executable "$(rustup which --toolchain 1.99.1 cargo)"
+        run: |
+          # This owned validation process creates private Session socket fixtures.
+          # Match the qualified fixture mode; no live app or global umask changes.
+          umask 077
+          python integration/registry/verify.py --profile integrated --cargo-executable "$(rustup which --toolchain 1.99.1 cargo)"
       - name: Verify shared profile on Linux and Windows
         if: runner.os != 'macOS'
         run: python integration/registry/verify.py --profile shared
