@@ -248,3 +248,6 @@ Keep an inert component hook test within its named component. A P02-only cross-p
 
 
 A whole direct test image can exceed its finite child deadline even when Cargo passes. Preserve that failed cohort and partition the exact admitted image deterministically by fresh discovery, rather than increasing the deadline. Version the role, require complete disjoint method coverage and exact named outcomes, retain actual compile/source/image/driver-parent binding, and qualify TeX namespaces for each selected child. FFI Main6 admission remains a distinct role; inert executor tests are not native acceptance.
+
+
+When an existing reader binds an image-level method family atomically, deterministic partitioning must keep that family together. For security-policy replay, derive the execution/generation pair from the maintained P18 catalog and admit one dedicated security-p18 child. Other children retain exact disjoint discovery coverage and reject TeX markers without a namespace. A fixture larger than the partition size must exercise this composition boundary; do not infer it from a small all-in-one model.

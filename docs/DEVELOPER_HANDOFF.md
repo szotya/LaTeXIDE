@@ -482,3 +482,6 @@ PR272 P02 unit-boundary correction, 2026-12-01: the Windows inert P02 plan still
 
 
 PR272 hosted normal-image partition correction, 2026-12-01: run46733619728 passed322Python and609Cargo methods but its whole security-policy replay timed out at10s; this is retainedFAIL, not an assertion finding. The exact security-policy image now has its own versioned deterministic16-method partitions, independently checked against fresh discovery. Child10s, exact named outcomes, source/image/compile/driver/parent and per-child P18 namespace bindings remain strict. Main6/FFI partition admission is unchanged. Targeted inert positive/refusal tests precede fresh hosted qualification; publisher local native execution remains0.
+
+
+PR272 P18 partition composition correction, 2026-12-01: run46736472209 retained324Python/609CargoPASS but failed strict P18 selection before completing direct normal replay. The generic security groups had separated the required execution/generation pair. The unchanged P18 reader now receives both methods in one explicit security-p18 group; remaining methods use disjoint16-method groups with no inherited P18 environment or admitted TeX markers. A44-method inert security image reproduces the old refusal and checks the corrected pair/remaining union, parent and namespace tamper refusal. Native/current hosted qualification remains separate.

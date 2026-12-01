@@ -160,12 +160,13 @@ class Model:
                 text+=self.p18_outputs(self.env,image_role,row['binary'],6101+list(self.p18_images).index(image_role),child_pid)
                 text+=f'test result: ok. {len(row["ids"])} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n'
         elif name.startswith('normal-'):
-            ids=(self.p18_images[role]['ids'] if role else [n for n in self.all_ids+self.extra_ids if n not in self.a.EXCLUDED])
+            full_ids=(self.p18_images[role]['ids'] if role else [n for n in self.all_ids+self.extra_ids if n not in self.a.EXCLUDED])
+            ids=[n for n in full_ids if n in argv] if '--exact' in argv else full_ids
             text='running '+str(len(ids))+' tests\n'+''.join('test '+n+' ... ok\n' for n in ids)
-            if self.env:
+            if self.env and 'LATEXIDE_P18_PHASE2_ROOT' in env:
                 self.normal_envs.append(dict(env))
                 if role:text+=self.p18_outputs(env,role,Path(argv[0]),child_pid,os.getpid())
-            filtered=0 if role else 4
+            filtered=(0 if role else 4)+len(full_ids)-len(ids)
             text+=f'test result: ok. {len(ids)} passed; 0 failed; 0 ignored; 0 measured; {filtered} filtered out;\n'
         elif name.startswith('discovery'):
             if role:
@@ -1494,12 +1495,19 @@ class FFIPartitionEndToEndTests(unittest.TestCase):
             with self.subTest(fault=fault):self.refused(m,p)
 
     def test_security_partition_p18_current_namespace_is_not_ffi_namespace(self):
-        m=Model(self);m.enable_p18();proof=m.capture();qualified=m.validate()
-        self.assertEqual(qualified["normal_methods"],7)
+        m=Model(self);m.enable_p18()
+        # Larger than one partition: the small two-method model cannot expose
+        # separating the required execution/generation pair across children.
+        m.p18_images["security-policy"]["ids"]=sorted(m.p18_images["security-policy"]["ids"]+
+            [f"security_extra::method_{i:03}" for i in range(40)])
+        proof=m.capture();qualified=m.validate()
+        self.assertEqual(qualified["normal_methods"],47)
         index=next(i for i,img in enumerate(proof["images"]) if img["target"]=="security_policy_contract")
         envelope=proof["normal"][index]
         self.assertEqual(envelope["variant"],m.a.SECURITY_NORMAL_VARIANT)
-        self.assertEqual(len(envelope["plan"]),1)
+        self.assertEqual(len(envelope["plan"]),4)
+        self.assertEqual(envelope["plan"][0]["family"],"security-p18")
+        self.assertEqual([len(x["methods"]) for x in envelope["plan"]],[2,16,16,10])
         row=m.a.read(envelope["records"][0]["path"])
         self.assertEqual(set(row["p18_namespace"]["outputs"]),{"2","3"})
         self.assertEqual(row["parent_pid"],os.getpid())

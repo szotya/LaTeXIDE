@@ -1793,3 +1793,6 @@ PR272 inert hook isolation: run46731190197 retained its Windows P02-planERROR; n
 
 
 PR272 security normal replay: retain8c8fa1d0/run46733619728 timeout and allUNRUN downstream gates. Split only the exact security_policy_contract image into deterministic disjoint groups of at most16 discovered methods; all groups must pass and their union must equal discovery. A separate version rejects cross-role envelopes and wrong parent/source/timeout, while TeX/PDF records remain bound to each actual child selection and namespace. This CI-only correction changes no Rust/runtime/oracle/timeout/skip and needs new exact-HEAD hosted evidence.
+
+
+PR272 retain56c08cc8/run46736472209 P18-selectionFAIL and downstreamUNRUN. The CI plan now keeps the two source-declared P18 methods together, preserving the existing full-pair reader rather than relaxing it for partial children. A larger44-method inert fixture supplies a real RED→GREEN executor/reader regression; non-P18 partitions must have neither inherited P18 environment nor P18 output markers. All child10s, completeness/source/image/parent/nonce and normal Main6 guards remain; Rust and local native delta0.

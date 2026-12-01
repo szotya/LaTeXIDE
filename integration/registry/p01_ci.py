@@ -340,8 +340,14 @@ def ffi_partition_plan(root, image, discovered, index):
         require(methods and set(methods).issubset(wanted) and not claimed.intersection(methods),"Missing/overlapping FFI family")
         claimed.update(methods);groups.append({"family":label,"methods":methods})
     if security_partitioned_image(root, image):
-        for offset in range(0, len(wanted), FFI_NORMAL_GROUP_SIZE):
-            family("security-methods-"+str(offset//FFI_NORMAL_GROUP_SIZE), wanted[offset:offset+FFI_NORMAL_GROUP_SIZE])
+        # The unchanged P18 reader admits the complete phase2/phase3 pair for
+        # one actual image/child. Keep that pair in a dedicated exact group.
+        tex=sorted(_p18_module().IMAGE_METHODS["security-policy"]["methods"].values())
+        if set(tex).intersection(wanted):
+            family("security-p18", tex)
+        rest=sorted(set(wanted)-claimed)
+        for offset in range(0, len(rest), FFI_NORMAL_GROUP_SIZE):
+            family("security-methods-"+str(offset//FFI_NORMAL_GROUP_SIZE), rest[offset:offset+FFI_NORMAL_GROUP_SIZE])
         require(groups and len(groups)<1000 and claimed==set(wanted), "Incomplete security plan")
         for number, group in enumerate(groups):
             group["phase"]="normal-"+str(index)+"-p"+f"{number:03}"
@@ -610,13 +616,13 @@ def normal_observation(images, discoveries, records, scratch, nonce, context, p1
             require(error_field not in record,
                     f"P01 {name} {error_field}: {record.get(error_field)!r}")
         if ffi_child is not None:
-            if not security_partitioned_image(Path(context["cwd"]),image):
+            if ffi_child["family"]!="security-p18":
                 require(not re.search(r"P18_PHASE[23]_TEX_(?:ARTIFACTS|IDENTITY)=",raw),"Unbound P18 output in FFI partition")
             if ffi_child["family"]!="main6":require(not re.search(r"P00_MAIN_(?:PARENT|SOURCE|FIXTURE|DONE|ORACLE) ",raw),"Main6 marker outside its partition")
             if ffi_child["family"]!="p02":require(not re.search(r"P02_(?:RUNTIME|WORKSPACE)_FIXTURE ",raw),"P02 marker outside its partition")
             if ffi_child["family"]!="f05":require("PR68_CASE\t" not in raw,"F05 marker outside its partition")
         namespace = None
-        if p18 is not None and (ffi_child is None or security_partitioned_image(Path(context["cwd"]),image)):
+        if p18 is not None and (ffi_child is None or ffi_child["family"]=="security-p18"):
             retained = record.get("p18_namespace", {})
             namespace = _p18_namespace(scratch, name, image, context, nonce,
                                        expected_command, p18, driver_pid=retained.get("driver_pid"))
@@ -998,10 +1004,13 @@ def qualify(root, record, expected_argv, run_id, source_sha256, target, proof_pa
     def invoke(name, argv, bound_image, timeout=10, *, normal_ids=None, partition_binding=None):
         invocation_env = dict(clean)
         namespace = None
+        if (partition_binding is not None and security_partitioned_image(root,bound_image)
+                and partition_binding["family"]!="security-p18"):
+            for key in P18_ENV:invocation_env.pop(key,None)
         if name.startswith("normal-"):
             pair=discovery[normal_phase_index(name)]
             ids=normal_ids if normal_ids is not None else parse_discovery(text(pair["all"]["log"]["path"]))
-        if p18 is not None and name.startswith("normal-") and (partition_binding is None or security_partitioned_image(root,bound_image)):
+        if p18 is not None and name.startswith("normal-") and (partition_binding is None or partition_binding["family"]=="security-p18"):
             namespace = _p18_namespace(scratch, name, bound_image, context, nonce, argv, p18, create=True)
             invocation_env.update(namespace["environment"])
         f05_namespace = None
