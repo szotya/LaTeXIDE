@@ -86,6 +86,24 @@ jobs:
         shell: bash
         run: |
           python integration/registry/p00_main_fixture.py --ci-normal-witness "$GITHUB_WORKSPACE" "$RUNNER_TEMP/latexide-p00-normal" "$GITHUB_ENV"
+      - name: Bind explicit C ABI host prerequisites
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          clang="$(xcrun --find clang)"
+          sdk="$(xcrun --show-sdk-path)"
+          resource="$("$clang" -print-resource-dir)"
+          tree="$(git rev-parse 'HEAD^{tree}')"
+          test -n "$clang"
+          test -n "$sdk"
+          test -n "$resource"
+          test -n "$tree"
+          {
+            echo "P03_CI_CLANG=$clang"
+            echo "P03_CI_SDK=$sdk"
+            echo "P03_CI_CLANG_RESOURCE=$resource/include"
+            echo "P03_CI_MAIN_TREE=$tree"
+          } >> "$GITHUB_ENV"
       - name: Verify selected common and provider profile
         if: runner.os == 'macOS'
         shell: bash
@@ -95,7 +113,11 @@ jobs:
           LATEXIDE_P18_PHASE2_ROOT: ${{ runner.temp }}/latexide-p18-phase2
           LATEXIDE_P18_TEX_PREFIX: ${{ runner.temp }}/latexide-p18-toolchain/texlive
           LATEXIDE_P18_TEX_RUN: ci-${{ github.run_id }}-${{ github.run_attempt }}
-        run: python integration/registry/verify.py --profile integrated --cargo-executable "$(rustup which --toolchain 1.99.1 cargo)"
+        run: |
+          # This owned validation process creates private Session socket fixtures.
+          # Match the qualified fixture mode; no live app or global umask changes.
+          umask 077
+          python integration/registry/verify.py --profile integrated --cargo-executable "$(rustup which --toolchain 1.99.1 cargo)"
       - name: Verify shared profile on Linux and Windows
         if: runner.os != 'macOS'
         run: python integration/registry/verify.py --profile shared

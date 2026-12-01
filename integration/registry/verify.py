@@ -37,6 +37,9 @@ p02_ci = p01_ci._p02_module()
 _p00_spec = importlib.util.spec_from_file_location("latexide_p00_main_fixture", Path(__file__).with_name("p00_main_fixture.py"))
 p00_main = importlib.util.module_from_spec(_p00_spec)
 _p00_spec.loader.exec_module(p00_main)
+_p03_spec = importlib.util.spec_from_file_location("latexide_p03_ci", Path(__file__).with_name("p03_ci.py"))
+p03_ci = importlib.util.module_from_spec(_p03_spec)
+_p03_spec.loader.exec_module(p03_ci)
 
 
 def digest(path):
@@ -87,7 +90,7 @@ def execute_step(name, argv, cwd, log, timeout, env=None):
     result = {"name": name, "command": list(argv), "status": status, "exit_code": code,
               "timed_out": timed_out, "duration_ms": round((time.monotonic() - started) * 1000),
               "launch_preparation_ms": preparation_ms,
-              "reason": reason, "child_pid": child_pid, "artifact_sha256": None,
+              "reason": reason, "child_pid": child_pid, "parent_pid": os.getpid(), "artifact_sha256": None,
               "log": {"kind": "command_log", "path": str(log), "sha256": digest(log)}}
     if p00_process:
         result.update(launcher_command=list(launch_argv), p00_process=p00_process,
@@ -309,6 +312,11 @@ def run_checks(root, source_paths, steps, log_dir, timeout, artifact_roots=()):
                 record["status"] = "stale_artifact"
                 record["reason"] = str(error)
     for step, record in zip(steps, records):
+        if step.get("p03_cohort") and record.get("status") == "passed":
+            try:
+                record["p03_qualification"] = p03_ci.validate_result(root, root / step["p03_cohort"]["result"], record["verification_run_id"], before["sha256"])
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                record["status"] = "stale_artifact"; record["reason"] = str(error)
         if step.get("p02_cohort") and record.get("status") == "passed":
             try:
                 qualification = p02_ci.validate(root, root / step["p02_cohort"]["proof"], record, step["argv"],
@@ -435,6 +443,10 @@ def build_steps(root, args, platform, machine):
                       "argv": [sys.executable, "integration/registry/p18_ci.py", "--rust-log", str(rust_log), "--result", str(p18_result)],
                       "summary_path": ref(p18_result), "summary_suite": "p18-pdfs", "artifact_index": ref(p18_result),
                       "required_artifact_kinds": ["p18_pdf_checker", "p18_compiler_pdf", "p18_pdf_render", "p18_pdf_validation"]})
+    if supported and args.profile in {"shared", "integrated"} and p03_ci.catalog(root) is not None:
+        steps.append(p03_ci.step(root, run_dir, rust))
+        p03_ci.progress_catalog(root)
+        steps.append(p03_ci.progress_step(root, run_dir, rust))
     if p02_selected:
         rust_step = next(step for step in steps if step["name"] == rust)
         if "--message-format=json" not in rust_step["argv"]:

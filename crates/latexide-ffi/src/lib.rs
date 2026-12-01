@@ -127,3 +127,9 @@ pub unsafe extern "C" fn latexide_string_free(reply: *mut c_char) {
         drop(unsafe { CString::from_raw(reply) });
     }
 }
+
+#[cfg(all(test,target_os="macos"))]
+mod session_test_support;
+#[cfg(all(test,target_os="macos"))]
+#[path="session_stopjoin_observation_tests.rs"]
+mod session_stopjoin_observation_tests;

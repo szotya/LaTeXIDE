@@ -415,7 +415,10 @@ class P02VerifierHooks(unittest.TestCase):
                     actual = original_mode(path)
                     return 0o644 if Path(path).suffix == ".rs" and actual == 0o666 else actual
                 boundary = patch.object(v.p01_ci, "_mode", virtual_mac_source_mode) if os.name == "nt" and platform == "darwin" else nullcontext()
-                with boundary:
+                # This unit proves P02's plan/proof hook, not native P03 admission.
+                # P03's real catalog is independently required by the actual Mac
+                # pipeline and its own reader tests; this fixture has no C ABI proof.
+                with boundary, patch.object(v.p03_ci, "catalog", return_value=None):
                     steps = v.build_steps(ROOT, args, platform, machine)
                 rust = next(step for step in steps if step["name"] == "rust-workspace")
                 clean = next(step for step in steps if step["name"] == "runtime-clean")
