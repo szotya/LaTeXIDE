@@ -29,12 +29,14 @@ static int reply_until(int fd,uint64_t deadline) {
         if (n<0 && (errno==EINTR || errno==EAGAIN || errno==EWOULDBLOCK)) continue;
         if (n<=0) return -1;
         used+=(size_t)n;reply[used]='\0';
-        if (memchr(reply,'\n',used)!=NULL) {
-            int ok=strstr(reply,"\"ok\":true")!=NULL && strstr(reply,"\"protocol_version\":1")!=NULL;
+        const char *newline=memchr(reply,'\n',used);
+        if (newline!=NULL) {
+            int ok=reply_json_ok(reply,(size_t)(newline-reply));
             secure_zero(reply,sizeof(reply));return ok?0:-1;
         }
     }
-    secure_zero(reply,sizeof(reply));return 1;
+    int status=used+1>=sizeof(reply)?-1:1;
+    secure_zero(reply,sizeof(reply));return status;
 }
 
 struct held_client {
@@ -142,7 +144,7 @@ static int progress_main(int argc,char **argv) {
         if (b_outcome==1) {b_late=reply_until(b,b_start+2000000000ull)==0;b_late_ns=monotonic_ns();}
     }
     failure_stage="progress_oracle";
-    if (b_outcome==0 && (!slow || (a.pending_before && a.pending_after && a.completed_reply && !a.hard_expired &&
+    if (b_outcome==0 && b_start>0 && b_end>=b_start && b_end-b_start<=1000000000ull && (!slow || (a.pending_before && a.pending_after && a.completed_reply && !a.hard_expired &&
         b_end<a.newline_ns && b_end<a.close_begin_ns && a.close_begin_ns-a.ready_ns<2000000000ull))) result=0;
 cleanup:
     if (thread_started) {
@@ -158,12 +160,13 @@ cleanup:
     pthread_cond_destroy(&a.cond);pthread_mutex_destroy(&a.mutex);
     printf("{\"case\":\"%s\",\"status\":\"%s\",\"stage\":\"%s\",\"pid\":%ld,\"parent_pid\":%ld,\"nonce\":\"%s\",\"B_outcome\":%d,\"B_elapsed_ns\":%llu,\"B_start_ns\":%llu,\"B_end_ns\":%llu,\"B_late_reply\":%d,\"B_late_ns\":%llu,\"A_pending_before\":%d,\"A_pending_after\":%d,\"A_completed_reply\":%d,\"A_hard_expired\":%d,\"A_ready_ns\":%llu,\"A_newline_ns\":%llu,\"A_close_begin_ns\":%llu,\"A_closed_ns\":%llu,\"runtime_free\":%d,\"matching_reply_free\":%d,\"owned_endpoints_absent\":%d,\"SIGPIPE_default\":%d}\n",
         name,result==0?"PASS":"FAIL",failure_stage,(long)getpid(),(long)getppid(),nonce,b_outcome,
-        (unsigned long long)(b_end-b_start),(unsigned long long)b_start,(unsigned long long)b_end,b_late,(unsigned long long)b_late_ns,
+        (unsigned long long)(b_end>=b_start?b_end-b_start:0),(unsigned long long)b_start,(unsigned long long)b_end,b_late,(unsigned long long)b_late_ns,
         a.pending_before,a.pending_after,a.completed_reply,a.hard_expired,(unsigned long long)a.ready_ns,(unsigned long long)a.newline_ns,
         (unsigned long long)a.close_begin_ns,(unsigned long long)a.closed_ns,freed,matching_free,cleanup_ok,default_sigpipe());
     return result;
 }
 int main(int argc,char **argv) {
+    if (!reply_json_selfcheck()) return 66;
     if (argc>1 && (strcmp(argv[1],"N01")==0 || strcmp(argv[1],"N02")==0 || strcmp(argv[1],"N03")==0)) return maintained_lifecycle_main(argc,argv);
     return progress_main(argc,argv);
 }

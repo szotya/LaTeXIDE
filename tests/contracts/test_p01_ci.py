@@ -59,7 +59,7 @@ class Model:
         test.enterContext(patch.object(self.a,'F05_SOURCE_PINS',{}))
         if verifier:test.enterContext(patch.object(verifier.evidence.p01_ci,'F05_SOURCE_PINS',{}))
         base=fixture_parent()
-        self.root=Path(tempfile.mkdtemp(prefix='synthetic-p01-',dir=base))
+        self.root=Path(tempfile.mkdtemp(prefix='synthetic-p01-',dir=base)).resolve(strict=True)
         self.calls=[];self.mode=None;self.extra_ids=[];self.extra_ignored=[];self.env={};self.normal_envs=[];self.p18_images={}
         self.all_ids=sorted([*self.a.EXCLUDED,'ordinary_contract'])
         self.run_id=secrets.token_hex(16)
@@ -1349,7 +1349,7 @@ class FFIPartitionEndToEndTests(unittest.TestCase):
                     f.write('running 40 tests\n'+''.join('test '+n+' ... ok\n' for n in methods))
                     f.write('test result: ok. 40 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n')
                 row['log']['sha256']=hashlib.sha256(Path(log).read_bytes()).hexdigest();return row
-            if Path(argv[0])!=binary:return original(name,argv,cwd,log,timeout,env)
+            if Path(argv[0]).resolve(strict=True)!=binary.resolve(strict=True):return original(name,argv,cwd,log,timeout,env)
             m.calls.append((name,list(argv),timeout));log=Path(log)
             if '--list' in argv:
                 selected=[] if '--ignored' in argv else methods
@@ -1370,6 +1370,26 @@ class FFIPartitionEndToEndTests(unittest.TestCase):
         self.assertTrue(all(timeout==10 for name,_,timeout in m.calls if name.startswith('normal-1-p')))
         self.assertEqual(proof['schema'],4)
         return m,proof
+
+
+    def test_PF07_original_reference_single_buffer_and_duplicate_keys(self):
+        a=module('p01_ci');scratch=Path(tempfile.mkdtemp(prefix='partition-read-',dir=fixture_parent())).resolve()
+        path=scratch/'normal-0.json';path.write_bytes(b'{"value":1}');path.chmod(0o600)
+        reference=a.binding(path)
+        with patch.object(a,'read',side_effect=AssertionError('second pathname read')):
+            self.assertEqual(a._ffi_record_reference(reference,scratch,'normal-0'),{'value':1})
+        old_binding=a.binding
+        altered={**reference,'sha256':'0'*64}
+        with patch.object(a,'binding',side_effect=[reference,altered]),self.assertRaisesRegex(ValueError,'original reference changed'):
+            a._ffi_record_reference(reference,scratch,'normal-0')
+        real_open=Path.open
+        def swapped(p,*args,**kw):
+            return io.BytesIO(b'{"value":2}') if p==path and args and args[0]=='rb' else real_open(p,*args,**kw)
+        with patch.object(a,'binding',return_value=reference),patch.object(Path,'open',swapped),self.assertRaisesRegex(ValueError,'body changed'):
+            a._ffi_record_reference(reference,scratch,'normal-0')
+        path.write_bytes(b'{"value":1,"value":2}');path.chmod(0o600)
+        with self.assertRaisesRegex(ValueError,'Duplicate P01 evidence field'):
+            a._ffi_record_reference(old_binding(path),scratch,'normal-0')
 
     def child(self,m,p):
         ref=p['normal'][1]['records'][0];path=Path(ref['path']);return path,json.loads(path.read_bytes())

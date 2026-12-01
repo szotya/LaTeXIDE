@@ -188,6 +188,131 @@ static int send_all(int descriptor, const char *bytes, size_t length) {
     return 0;
 }
 
+/* Bounded JSON syntax reader for the first reply frame, never substring search. */
+static void reply_json_space(const char **at, const char *end) {
+    while (*at < end && (**at == ' ' || **at == '\t' || **at == '\r' || **at == '\n')) ++*at;
+}
+static int reply_json_string(const char **at, const char *end, const char **text, size_t *length) {
+    if (*at == end || *(*at)++ != '"') return 0;
+    const char *start = *at;
+    while (*at < end) {
+        unsigned char c = (unsigned char)*(*at)++;
+        if (c == '"') { *text = start; *length = (size_t)(*at - start - 1); return 1; }
+        if (c < 0x20) return 0;
+        if (c == '\\') {
+            if (*at == end) return 0;
+            c = (unsigned char)*(*at)++;
+            if (c == 'u') {
+                for (int i = 0; i < 4; ++i) {
+                    if (*at == end) return 0;
+                    c = (unsigned char)*(*at)++;
+                    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return 0;
+                }
+            } else if (c == 0 || strchr("\"\\/bfnrt", c) == NULL) return 0;
+        }
+    }
+    return 0;
+}
+static int reply_json_value(const char **at, const char *end, unsigned depth) {
+    if (depth > 64) return 0;
+    reply_json_space(at, end);
+    if (*at == end) return 0;
+    char first = **at;
+    if (first == '"') { const char *s; size_t n; return reply_json_string(at, end, &s, &n); }
+    if (first == '{' || first == '[') {
+        const char close = first == '{' ? '}' : ']'; ++*at;
+        reply_json_space(at, end);
+        if (*at < end && **at == close) { ++*at; return 1; }
+        for (;;) {
+            if (first == '{') {
+                const char *s; size_t n;
+                if (!reply_json_string(at, end, &s, &n)) return 0;
+                reply_json_space(at, end);
+                if (*at == end || *(*at)++ != ':') return 0;
+            }
+            if (!reply_json_value(at, end, depth + 1)) return 0;
+            reply_json_space(at, end);
+            if (*at == end) return 0;
+            char separator = *(*at)++;
+            if (separator == close) return 1;
+            if (separator != ',') return 0;
+            reply_json_space(at, end);
+        }
+    }
+    const char *literals[] = {"true", "false", "null"};
+    for (size_t i = 0; i < 3; ++i) {
+        size_t n = strlen(literals[i]);
+        if ((size_t)(end - *at) >= n && memcmp(*at, literals[i], n) == 0) { *at += n; return 1; }
+    }
+    if (**at == '-') ++*at;
+    if (*at == end) return 0;
+    if (**at == '0') ++*at;
+    else {
+        if (**at < '1' || **at > '9') return 0;
+        do { ++*at; } while (*at < end && **at >= '0' && **at <= '9');
+    }
+    if (*at < end && **at == '.') {
+        ++*at; const char *digits = *at;
+        while (*at < end && **at >= '0' && **at <= '9') ++*at;
+        if (*at == digits) return 0;
+    }
+    if (*at < end && (**at == 'e' || **at == 'E')) {
+        ++*at;
+        if (*at < end && (**at == '+' || **at == '-')) ++*at;
+        const char *digits = *at;
+        while (*at < end && **at >= '0' && **at <= '9') ++*at;
+        if (*at == digits) return 0;
+    }
+    return 1;
+}
+static int reply_json_ok(const char *frame, size_t length) {
+    const char *at = frame, *end = frame + length;
+    unsigned seen = 0;
+    reply_json_space(&at, end);
+    if (at == end || *at++ != '{') return 0;
+    reply_json_space(&at, end);
+    for (;;) {
+        const char *key; size_t size;
+        if (!reply_json_string(&at, end, &key, &size)) return 0;
+        /* Canonical producer field names are unescaped; reject alternate or
+           duplicate escaped spellings rather than assigning ambiguous roles. */
+        if (memchr(key, '\\', size) != NULL) return 0;
+        reply_json_space(&at, end);
+        if (at == end || *at++ != ':') return 0;
+        reply_json_space(&at, end);
+        const char *value = at;
+        if (!reply_json_value(&at, end, 0)) return 0;
+        unsigned field = size == 2 && memcmp(key, "ok", 2) == 0 ? 1u :
+            size == 16 && memcmp(key, "protocol_version", 16) == 0 ? 2u : 0u;
+        if (field) {
+            if ((seen & field) != 0 || (field == 1 && (at - value != 4 || memcmp(value, "true", 4) != 0)) ||
+                (field == 2 && (at - value != 1 || *value != '1'))) return 0;
+            seen |= field;
+        }
+        reply_json_space(&at, end);
+        if (at == end) return 0;
+        char separator = *at++;
+        if (separator == '}') break;
+        if (separator != ',') return 0;
+        reply_json_space(&at, end);
+    }
+    reply_json_space(&at, end);
+    return seen == 3 && at == end;
+}
+static int reply_json_selfcheck(void) {
+    const char *good[] = {"{\"ok\":true,\"protocol_version\":1}",
+        " { \"protocol_version\" : 1, \"result\" : [null,false,1.5e2,{\"x\":\"string\"}], \"ok\" : true } "};
+    const char *bad[] = {"{\"ok\":true,\"protocol_version\":10}", "{\"ok\":true,\"protocol_version\":1.0}",
+        "{\"ok\":false,\"protocol_version\":1}", "{\"ok\":true,\"protocol_version\":true}",
+        "{\"ok\":false,\"nested\":{\"ok\":true},\"protocol_version\":1}",
+        "{\"ok\":true,\"ok\":false,\"protocol_version\":1}", "{\"ok\":true,\"protocol_version\":1}junk",
+        "{\"ok\":false,\"protocol_version\":1}\n{\"ok\":true,\"protocol_version\":1}",
+        "{\"ok\":true,\"protocol_version\":1,}", "{\"ok\":true,\"protocol_version\":01}"};
+    for (size_t i = 0; i < sizeof(good)/sizeof(good[0]); ++i) if (!reply_json_ok(good[i], strlen(good[i]))) return 0;
+    for (size_t i = 0; i < sizeof(bad)/sizeof(bad[0]); ++i) if (reply_json_ok(bad[i], strlen(bad[i]))) return 0;
+    return 1;
+}
+
 static int read_reply_line(int descriptor, char *output, size_t capacity) {
     size_t used = 0;
     const uint64_t deadline = monotonic_ns() + 2000000000ull;
@@ -203,7 +328,7 @@ static int read_reply_line(int descriptor, char *output, size_t capacity) {
         if (newline != NULL) {
             const size_t line_length = (size_t)(newline - output);
             output[line_length] = '\0';
-            return strstr(output, "\"ok\":true") != NULL && strstr(output, "\"protocol_version\":1") != NULL ? 0 : -1;
+            return reply_json_ok(output, line_length) ? 0 : -1;
         }
     }
     return -1;
@@ -230,6 +355,7 @@ static int path_absent(const char *path) {
 }
 
 int main(int argc, char **argv) {
+    if (!reply_json_selfcheck()) return 66;
     if (argc != 5 || (strcmp(argv[1], "N01") != 0 && strcmp(argv[1], "N02") != 0 && strcmp(argv[1], "N03") != 0)) return 64;
     const char *case_id = argv[1];
     const char *project = argv[2];

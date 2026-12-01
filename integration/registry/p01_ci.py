@@ -79,13 +79,15 @@ def uint(value, message, maximum=None):
     return value
 
 
+def unique(pairs):
+    result = {}
+    for k, v in pairs:
+        require(k not in result, "Duplicate P01 evidence field")
+        result[k] = v
+    return result
+
+
 def read(path, limit=1024 * 1024):
-    def unique(pairs):
-        result = {}
-        for k, v in pairs:
-            require(k not in result, "Duplicate P01 evidence field")
-            result[k] = v
-        return result
     with Path(path).open("rb") as f:
         raw = f.read(limit + 1)
     require(len(raw) <= limit, "P01 evidence quota")
@@ -387,12 +389,12 @@ def _ffi_record_reference(reference, scratch, phase):
     path=Path(scratch)/(phase+".json");private_path(path,scratch)
     require(reference.get("path")==str(path) and same(reference,binding(path)),"Stale/foreign FFI partition record binding")
     st=path.lstat();require(st.st_nlink==1 and _mode(path)==(0o600 if os.name=="posix" else 0o666),"FFI private record mode/link")
-    before=binding(path)
+    require(same(binding(path),reference),"FFI partition original reference changed")
     with path.open("rb") as f:raw=f.read(1024*1024+1)
-    require(len(raw)<=1024*1024 and len(raw)==before["bytes"] and hashlib.sha256(raw).hexdigest()==before["sha256"] and
-            same(binding(path),before),"FFI partition record body changed while reading")
-    record=read(path)
-    require(same(binding(path),before),"FFI partition record changed after parsing")
+    require(len(raw)<=1024*1024 and len(raw)==reference["bytes"] and hashlib.sha256(raw).hexdigest()==reference["sha256"] and
+            same(binding(path),reference),"FFI partition record body changed while reading")
+    record=json.loads(raw,object_pairs_hook=unique)
+    require(same(binding(path),reference),"FFI partition record changed after parsing")
     return record
 
 def ffi_partition_records(root,image,discovery,envelope,index,scratch,nonce,context):

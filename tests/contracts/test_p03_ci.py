@@ -17,6 +17,8 @@ class P03CIAdmissionTests(unittest.TestCase):
         base = Path(os.environ.get("P03_CI_PYTHON_FIXTURE", ROOT / ".local/p03-ci-inert"))
         base.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.root = Path(tempfile.mkdtemp(prefix="guard-", dir=base))
+        import shutil
+        self.addCleanup(shutil.rmtree,self.root)
 
     def test_01_exact_standard_step_and_three_case_accounting(self):
         data = json.loads((ROOT / p03.CATALOG).read_bytes())
@@ -104,7 +106,7 @@ class P03ProgressCIAdmissionTests(unittest.TestCase):
         return row
 
     def test_progress_01_exact_standard_selection_and_dependency(self):
-        spec=p03.progress_catalog(ROOT)
+        spec=json.loads((ROOT/p03.CATALOG).read_bytes())
         self.assertEqual(spec["progress"]["cases"],["H01","S01"])
         step=p03.progress_step(ROOT,ROOT/".local/inert-progress","rust-workspace")
         self.assertEqual(step["depends_on"],["rust-workspace","p03-session-lifecycle"])
@@ -139,9 +141,77 @@ class P03ProgressCIAdmissionTests(unittest.TestCase):
                     self.reader.validate_normal_roles(data,"aarch64-apple-darwin",self.loader)
 
 
+    def test_progress_07_portable_retained_identity_and_reparse_refusal(self):
+        from types import SimpleNamespace
+        import stat
+        reader = self.reader
+        base = Path(os.environ.get("P03_CI_PYTHON_FIXTURE", ROOT/".local/p03-ci-inert"))
+        base.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path = Path(tempfile.mkdtemp(prefix="identity-",dir=base))/"data"
+        import shutil
+        self.addCleanup(shutil.rmtree,path.parent)
+        path.write_bytes(b"inert retained metadata")
+        expected = reader.identity(path)
+        native_os = reader.os
+        class NoNoFollow:
+            def __getattr__(self, name):
+                if name == "O_NOFOLLOW": raise AttributeError(name)
+                return getattr(native_os, name)
+        with patch.object(reader, "os", NoNoFollow()):
+            self.assertEqual(reader.identity(path), expected)
+            actual_lstat = Path.lstat
+            row = actual_lstat(path)
+            fields = {n:getattr(row,n) for n in dir(row) if n.startswith("st_")}
+            fields["st_file_attributes"] = getattr(stat,"FILE_ATTRIBUTE_REPARSE_POINT",0x400)
+            with patch.object(Path,"lstat",return_value=SimpleNamespace(**fields)), self.assertRaisesRegex(ValueError,"non_regular_input"), patch.object(native_os,"open",side_effect=AssertionError("reparse must refuse before open")):
+                reader.identity(path)
+            with patch.object(Path,"lstat",side_effect=[row,SimpleNamespace(**{**fields,"st_ino":row.st_ino+1})]), self.assertRaisesRegex(ValueError,"input_changed"):
+                reader.identity(path)
+
+
+    def test_progress_08_receipt_buffer_and_exact_linker(self):
+        from types import SimpleNamespace
+        import hashlib,shutil
+        reader=self.reader
+        base=Path(os.environ.get("P03_CI_PYTHON_FIXTURE",ROOT/".local/p03-ci-inert"))
+        base.mkdir(mode=0o700,parents=True,exist_ok=True)
+        work=Path(tempfile.mkdtemp(prefix="receipt-reader-",dir=base));self.addCleanup(shutil.rmtree,work)
+        path=work/"receipt.json";raw=b'{"nonce":"original"}';path.write_bytes(raw)
+        sha=hashlib.sha256(raw).hexdigest()
+        with patch.object(reader,"load",side_effect=AssertionError("second pathname read")):
+            self.assertEqual(reader.verified_receipt(path,sha),{"nonce":"original"})
+        path.write_bytes(b'{"nonce":"replaced"}')
+        with self.assertRaisesRegex(ValueError,"receipt_hash"):
+            reader.verified_receipt(path,sha)
+        path.write_bytes(raw)
+        clang=work/"clang";clang.write_bytes(b"inert compiler; never executed")
+        linker=work/"ld";linker.write_bytes(b"inert linker; never executed")
+        other=work/"other-ld";other.write_bytes(linker.read_bytes())
+        bound=lambda p:{"path":str(p),"pin":reader.identity(p)}
+        self.assertEqual(reader.validate_linker(clang,bound(linker)),linker)
+        with self.assertRaisesRegex(ValueError,"linker_selection"):reader.validate_linker(clang,bound(other))
+
+    def test_progress_09_deleted_unconsumed_product_and_malformed_commands(self):
+        import hashlib,shutil
+        base=Path(os.environ.get("P03_CI_PYTHON_FIXTURE",ROOT/".local/p03-ci-inert"))
+        base.mkdir(mode=0o700,parents=True,exist_ok=True)
+        work=Path(tempfile.mkdtemp(prefix="deleted-product-",dir=base));self.addCleanup(shutil.rmtree,work)
+        root=work/"source";root.mkdir(mode=0o700)
+        for name in ("Cargo.toml","Cargo.lock","rust-toolchain.toml"):
+            (root/name).write_bytes(b"inert manifest")
+        frozen={**p03.product_map(root),"crates/unused.rs":{"kind":"file","mode":0o644,"size":1,"sha256":"a"*64}}
+        manifest=work/"source.json";p03.write(manifest,frozen)
+        original=work/"normal.json";p03.write(original,{"Cargo_exit":0,"normal_and_unit_distinct":True,"source_freeze":p03.record(manifest)})
+        with self.assertRaisesRegex(ValueError,"compiled product differs"):
+            p03.frozen_progress_normal(root,original,p03.pin(original)["sha256"],root)
+        for argv in [[],None,"short",["one"],["a","b","c",4,"e"]]:
+            with self.subTest(argv=argv),self.assertRaisesRegex(ValueError,"malformed case command"):
+                p03.case_argv({"argv":argv})
+
+
 class P03CurrentReceiverLinkmapTests(unittest.TestCase):
     def test_full_receiver_non_utf8_exact_archive_path(self):
-        """Full unmocked receiver on inert metadata; no image/tool is executed."""
+        """Real receiver/bytes; Windows models only owned POSIX fixture stat facts."""
         import copy
         import secrets
         import shlex
@@ -151,6 +221,17 @@ class P03CurrentReceiverLinkmapTests(unittest.TestCase):
         work=Path(tempfile.mkdtemp(prefix="receiver-r15-",dir=base))
         trace=os.environ.get("P03_R15_TRACE_DIR")
         if not trace:self.addCleanup(shutil.rmtree,work)
+        if os.name=="nt":
+            from types import SimpleNamespace
+            import stat
+            def fixture_stat(path):
+                path=Path(path)
+                self.assertTrue(path.resolve(strict=True).is_relative_to(work.resolve(strict=True)))
+                row=path.lstat()
+                fields={n:getattr(row,n) for n in dir(row) if n.startswith("st_")}
+                fields.update(st_uid=0,st_mode=stat.S_IFMT(row.st_mode)|(0o700 if path.is_dir() else 0o600))
+                return SimpleNamespace(**fields),0
+            self.enterContext(patch.object(p03,"progress_fixture_metadata",side_effect=fixture_stat))
         def put(path,value):
             p03.write(path,value);return p03.record(path)
         def raw(path,value,mode=0o600):
@@ -159,7 +240,8 @@ class P03CurrentReceiverLinkmapTests(unittest.TestCase):
             path.chmod(mode);return p03.record(path)
         current=p03.selected_source(ROOT);view=work/"source"
         frozen=p03.snapshot(ROOT,view,current);inventory=put(work/"source.json",frozen)
-        tool=raw(work/"INERT-tool-never-executed",b"inert metadata fixture; not a compiler\n")
+        tool=raw(work/"toolchain/clang",b"inert metadata fixture; not a compiler\n")
+        linker=raw(work/"toolchain/ld",b"inert metadata fixture; not a linker\n")
         ffi=raw(work/"normal/liblatexide_ffi.a",b"!<arch>\n")
         core=raw(work/"normal/liblatexide_core.rlib",b"!<arch>\n")
         empty=raw(work/"empty.raw",b"");image=raw(work/"INERT-image-never-executed",b"inert metadata fixture; not native code\n")
@@ -186,7 +268,7 @@ class P03CurrentReceiverLinkmapTests(unittest.TestCase):
         receipt={"schema":"latexide.normal-session-progress.v1","source":source,"compiled_source":source,
             "normal_build":build,"normal_roles":roles,"library":library,"validator":p03.record(view/p03.RUNNER),
             "consumer":p03.record(view/p03.PROGRESS_CONSUMER),"lifecycle_consumer":p03.record(view/p03.CONSUMER),
-            "header":p03.record(view/"include/latexide_core.h"),"compiler":tool,"linker":tool,
+            "header":p03.record(view/"include/latexide_core.h"),"compiler":tool,"linker":linker,
             "sdk_closure":sdk,"sdk_links":links,"host_sdk":str(work/"INERT-SDK")}
         nonce="1"*64;parent=902;outer=901
         expected_archive=ffi["path"].encode()
@@ -198,26 +280,34 @@ class P03CurrentReceiverLinkmapTests(unittest.TestCase):
             "prefix_archive_basename":str(archive.with_name("prefix-"+archive.name)).encode(),
             "suffix_archive_basename":str(archive.with_name(archive.stem+"-suffix"+archive.suffix)).encode(),
             "changed_archive_extension":str(archive.with_suffix(".different")).encode(),
+            "archive_extension_suffix":expected_archive+b".backup",
+            "archive_in_comment_only":expected_archive,
+            "receipt_nonce_mismatch":expected_archive,
+            "compile_nonce_mismatch":expected_archive,
+            "empty_case_argv":expected_archive,
         }
         outcomes=[]
         for label,archive_bytes in variants.items():
             with self.subTest(label=label):
                 case_root=work/label;case_root.mkdir(mode=0o700)
                 run=case_root/("run-"+nonce);run.mkdir(mode=0o700)
-                rawmap=b"\xffINERT nonUTF8 linkmap\x80\n"+archive_bytes+b"\n"
+                rawmap=b"# Object files:\n[  0] linker synthesized\n[  1] "+archive_bytes+b"(member.o)\n# Sections:\n# nonUTF8 \xff\x80\n"
+                if label=="archive_in_comment_only":rawmap=b"# Object files:\n# "+archive_bytes+b"\n# nonUTF8 \xff\x80\n"
                 with self.assertRaises(UnicodeDecodeError):rawmap.decode("utf-8")
                 valid=label=="valid_non_utf8_exact_path"
-                self.assertEqual(expected_archive in rawmap,valid)
+                link_valid=valid or label in {"receipt_nonce_mismatch","compile_nonce_mismatch","empty_case_argv"}
+                self.assertEqual(p03.linkmap_has_archive(rawmap,ffi["path"]),link_valid)
                 linkmap=raw(run/"caller.linkmap",rawmap)
                 dependencies={receipt[k]["path"]:receipt[k]["pin"] for k in ["consumer","lifecycle_consumer","header"]}
                 depfile=raw(run/"caller.d",("INERT-target: "+" ".join(shlex.quote(p) for p in dependencies)+"\n").encode())
                 rc=copy.deepcopy(receipt);rc["execution"]={"parent_pid":outer,"nonce":nonce,"work_root":str(run)}
+                if label=="receipt_nonce_mismatch":rc["execution"]["nonce"]="2"*64
                 rc_record=put(case_root/"receipt.json",rc)
                 command={"argv":[tool["path"],"INERT-NOT-EXECUTED"],"cwd":str(run),"pid":903,"parent_pid":parent,
                     "exit":0,"timeout":False,"wait_reaped":True,"start_ns":100,"end_ns":200,"stdout":empty,"stderr":empty}
                 compiled=put(case_root/"compiled.json",{"image":image,"compile":command,"library":library,
                     "compiled_source":source,"test_carrier":source,"validator":rc["validator"],
-                    "dependencies":dependencies,"dependency_count":len(dependencies),"depfile":depfile["pin"],"linkmap":linkmap["pin"],"nonce":nonce})
+                    "dependencies":dependencies,"dependency_count":len(dependencies),"depfile":depfile["pin"],"linkmap":linkmap["pin"],"nonce":"2"*64 if label=="compile_nonce_mismatch" else nonce})
                 rows=[]
                 for number,case in enumerate(["H01","S01"],1001):
                     project=run/"fixtures"/(case+"-"+nonce);project.mkdir(mode=0o700,parents=True)
@@ -233,6 +323,7 @@ class P03CurrentReceiverLinkmapTests(unittest.TestCase):
                     rows.append({"pid":number,"parent_pid":parent,"argv":[image["path"],case,str(project),nonce,str(parent)],
                         "exit":0,"timeout":False,"wait_reaped":True,"start_ns":100,"end_ns":200,"stdout":stdout,"stderr":empty,
                         "observation":obs,"fixture":fixture,"image":image["pin"],"nonce":nonce})
+                if label=="empty_case_argv":rows[0]["argv"]=[]
                 actual=put(case_root/"actual.json",{"status":"PASS","actual_cases":2,"selected":["H01","S01"],
                     "case_results":rows,"ignored":0,"filtered":0,"UNRUN":0,"Rust_Core_builds":0,"new_C11_links":1,"parent_pid":parent})
                 guards=put(case_root/"guards.json",{"status":"EXPECTED_REFUSAL","compiler_product_children":0,
@@ -251,12 +342,13 @@ class P03CurrentReceiverLinkmapTests(unittest.TestCase):
                     self.assertEqual(p03.validate_result(ROOT,Path(summary["path"]),run_id,current["sha256"])["actual_cases"],2)
                     outcome="INERT_ADMISSION"
                 else:
-                    with self.assertRaisesRegex(ValueError,"P03 raw linkmap exact normal archive"):
+                    reason="nonce mismatch" if label in {"receipt_nonce_mismatch","compile_nonce_mismatch"} else "malformed case command" if label=="empty_case_argv" else "P03 raw linkmap exact normal archive"
+                    with self.assertRaisesRegex(ValueError,reason):
                         p03.validate_result(ROOT,Path(summary["path"]),run_id,current["sha256"])
                     outcome="EXPECTED_REFUSAL"
                 outcomes.append({"subcase":label,"outcome":outcome,"summary":summary,"linkmap":linkmap,
                     "role":"INERT_METADATA_ONLY_NOT_A_NATIVE_CASE_OR_COMPILER_PROOF"})
-        self.assertEqual(len(outcomes),6)
+        self.assertEqual(len(outcomes),len(variants))
         if trace:
             trace_root=Path(trace);trace_root.mkdir(mode=0o700,parents=True,exist_ok=True)
             put(trace_root/(work.name+".json"),{"tests":1,"subcases":outcomes,"fixture_root":str(work),"native_children":0,
@@ -273,6 +365,12 @@ class P00ExplicitLocalNormalAdmissionTests(unittest.TestCase):
         base=Path(os.environ.get("P03_CI_PYTHON_FIXTURE",ROOT/".local/p03-ci-inert"))
         base.mkdir(mode=0o700,parents=True,exist_ok=True)
         owner=Path(tempfile.mkdtemp(prefix="local-normal-",dir=base)).resolve()
+        import shutil
+        self.addCleanup(shutil.rmtree,owner)
+        if os.name != "posix":
+            with self.assertRaisesRegex(ValueError, "private descriptor backend unavailable"):
+                helper.private(owner, True)
+            return  # Actual Windows backend refusal, never local-Mac admission.
         source=owner/"source";source.mkdir(mode=0o700)
         entry=source/"inert-entry.py";entry.write_bytes(b"INERT DATA; NEVER EXECUTED");entry.chmod(0o644)
         tools={}
@@ -288,8 +386,25 @@ class P00ExplicitLocalNormalAdmissionTests(unittest.TestCase):
             path=owner/("admission-"+str(index)+".json");path.write_text(json.dumps(body));path.chmod(0o600)
             sha=hashlib.sha256(path.read_bytes()).hexdigest()
             return helper._local_normal_admission(path,expected or sha,source,owner/"new-normal",owner/"env")
-        with patch.object(helper,"__file__",str(entry)),patch.dict(os.environ,{"GITHUB_ACTIONS":"false"}):
+        with patch.object(helper,"__file__",str(entry)), patch.object(helper.sys,"platform","darwin"), patch.dict(os.environ,{"GITHUB_ACTIONS":"false"}):
+            with patch.object(helper.sys,"platform","linux"), self.assertRaisesRegex(ValueError,"local admission origin"):
+                admitted(data,"non-mac")
+            with patch.dict(os.environ,{"GITHUB_ACTIONS":"true"}), self.assertRaisesRegex(ValueError,"local admission origin"):
+                admitted(data,"hosted")
             self.assertEqual(admitted(data,0),data)
+            with patch.object(helper,"read",side_effect=AssertionError("must parse admitted bytes")):
+                self.assertEqual(admitted(data,"single-buffer"),data)
+            real_fdopen=helper.os.fdopen
+            class SwappedBody:
+                def __init__(self,*args,**kw):self.inner=real_fdopen(*args,**kw)
+                def __enter__(self):self.inner.__enter__();return self
+                def __exit__(self,*args):return self.inner.__exit__(*args)
+                def fileno(self):return self.inner.fileno()
+                def read(self,limit):
+                    original=self.inner.read(limit)
+                    return original.replace(b'"nonce": "'+b'a'*64+b'"',b'"nonce": "'+b'c'*64+b'"')
+            with patch.object(helper.os,"fdopen",side_effect=SwappedBody), self.assertRaisesRegex(ValueError,"admission body changed"):
+                admitted(data,"body-swap")
             with self.assertRaisesRegex(ValueError,"admission hash"):admitted(data,1,"0"*64)
             for index,field in enumerate(("shape","parent","parent-bool","nonce","HEAD","scope","tool","entry"),2):
                 mutant=copy.deepcopy(data)

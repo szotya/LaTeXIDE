@@ -61,7 +61,7 @@ def source_inventory(lc, row: dict) -> tuple[Path, dict]:
     for relative, pin in entries.items():
         lc.require(not Path(relative).is_absolute() and ".." not in Path(relative).parts, "source_path")
         lc.require(lc.identity(root / relative) == pin, "stale_source_bytes")
-    actual = {str(p.relative_to(root)) for p in root.rglob("*") if p.is_file() or p.is_symlink()}
+    actual = {p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file() or p.is_symlink()}
     lc.require(actual == set(entries), "source_set")
     return root, entries
 
@@ -135,7 +135,7 @@ def validate(lc, receipt: dict, args) -> dict:
     # The fixed target and feature-vs-actual-argv guard is imported unchanged.
     lc.validate_normal_roles(view, library["target"])
     clang = lc.checked(receipt["compiler"])
-    lc.checked(receipt["linker"])
+    lc.validate_linker(clang, receipt["linker"])
     sdk, links = sdk_inputs(lc, receipt)
     parent = args.work_root.parent
     metadata = parent.lstat()
@@ -276,10 +276,10 @@ def main() -> int:
     parser.add_argument("--select", nargs="*", required=True)
     parser.add_argument("--guards-only", action="store_true")
     args = parser.parse_args()
+    os.umask(0o077)
     try:
         lc = lifecycle_validator(Path(__file__).with_name("test_session_lifecycle.py"), args.validator_sha256)
-        lc.require(lc.identity(args.receipt)["sha256"] == args.receipt_sha256, "receipt_hash")
-        receipt = lc.load(args.receipt)
+        receipt = lc.verified_receipt(args.receipt, args.receipt_sha256)
         qualified = validate(lc, receipt, args)
         if args.guards_only:
             result = {"status": "EXPECTED_REFUSAL", "guards": admission_guards(lc, receipt, args), "compiler_product_children": 0}

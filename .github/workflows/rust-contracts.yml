@@ -91,10 +91,19 @@ jobs:
         shell: bash
         run: |
           clang="$(xcrun --find clang)"
-          echo "P03_CI_CLANG=$clang" >> "$GITHUB_ENV"
-          echo "P03_CI_SDK=$(xcrun --show-sdk-path)" >> "$GITHUB_ENV"
-          echo "P03_CI_CLANG_RESOURCE=$("$clang" -print-resource-dir)/include" >> "$GITHUB_ENV"
-          echo "P03_CI_MAIN_TREE=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_ENV"
+          sdk="$(xcrun --show-sdk-path)"
+          resource="$("$clang" -print-resource-dir)"
+          tree="$(git rev-parse 'HEAD^{tree}')"
+          test -n "$clang"
+          test -n "$sdk"
+          test -n "$resource"
+          test -n "$tree"
+          {
+            echo "P03_CI_CLANG=$clang"
+            echo "P03_CI_SDK=$sdk"
+            echo "P03_CI_CLANG_RESOURCE=$resource/include"
+            echo "P03_CI_MAIN_TREE=$tree"
+          } >> "$GITHUB_ENV"
       - name: Verify selected common and provider profile
         if: runner.os == 'macOS'
         shell: bash

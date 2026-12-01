@@ -40,21 +40,44 @@ def require(condition: bool, code: str) -> None:
         raise Refusal(code)
 
 
-def identity(path: Path) -> dict:
+def read_identity(path: Path, limit=None):
     try:
         before = path.lstat()
-        require(stat.S_ISREG(before.st_mode), "non_regular_input")
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        require(stat.S_ISREG(before.st_mode) and not
+                (getattr(before, "st_file_attributes", 0) &
+                 getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)), "non_regular_input")
+        # O_NOFOLLOW stays mandatory where the OS supplies it. The portable
+        # retained-data reader also rejects Windows reparse nodes before open.
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
         with os.fdopen(fd, "rb") as stream:
             opened = os.fstat(stream.fileno())
-            require((opened.st_dev, opened.st_ino) == (before.st_dev, before.st_ino), "input_replaced")
-            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            same = lambda s: (s.st_dev, s.st_ino, s.st_uid, s.st_mode, s.st_nlink,
+                              s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+            require(same(opened) == same(before), "input_replaced")
+            raw = None if limit is None else stream.read(limit + 1)
+            require(raw is None or len(raw) <= limit, "receipt_quota")
+            digest = hashlib.file_digest(stream, "sha256").hexdigest() if raw is None else hashlib.sha256(raw).hexdigest()
             after = os.fstat(stream.fileno())
-        require((opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns) ==
-                (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns), "input_changed")
-        return {"kind": "file", "mode": stat.S_IMODE(after.st_mode), "size": after.st_size, "sha256": digest}
+        require(same(opened) == same(after) == same(path.lstat()), "input_changed")
+        return {"kind": "file", "mode": stat.S_IMODE(after.st_mode), "size": after.st_size, "sha256": digest}, raw
     except OSError as error:
         raise Refusal("missing_input") from error
+
+
+def identity(path: Path) -> dict:
+    return read_identity(path)[0]
+
+
+def verified_receipt(path: Path, expected_sha: str):
+    metadata, raw = read_identity(path, 1024 * 1024)
+    require(metadata["sha256"] == expected_sha and len(raw) == metadata["size"], "receipt_hash")
+    return json.loads(raw)
+
+
+def validate_linker(clang: Path, record: dict):
+    linker = checked(record)
+    require(linker.resolve(strict=True) == (clang.parent / "ld").resolve(strict=True), "linker_selection")
+    return linker
 
 
 def checked(record: dict) -> Path:
@@ -154,7 +177,7 @@ def validate(receipt: dict, args) -> dict:
     checked(build["core_normal"])
     validate_normal_roles(build, receipt["library"]["target"])
     clang = checked(receipt["compiler"])
-    checked(receipt["linker"])
+    validate_linker(clang, receipt["linker"])
     sdk_rows = load(checked(receipt["sdk_closure"]))
     for path, pin in sdk_rows.items():
         require(identity(Path(path)) == pin, "SDK_dependency_mismatch")
@@ -298,8 +321,7 @@ def main() -> int:
     args = parser.parse_args()
     os.umask(0o077)
     try:
-        require(identity(args.receipt)["sha256"] == args.receipt_sha256, "receipt_hash")
-        receipt = load(args.receipt)
+        receipt = verified_receipt(args.receipt, args.receipt_sha256)
         qualified = validate(receipt, args)
         if args.guards_only:
             result = {"status": "EXPECTED_REFUSAL", "inert_guards": inert_guards(receipt, args), "product_children": 0}

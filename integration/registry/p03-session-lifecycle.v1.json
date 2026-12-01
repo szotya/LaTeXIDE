@@ -20,14 +20,14 @@
     "tests/ffi_session_lifecycle.c": {
       "kind": "file",
       "mode": 420,
-      "size": 14564,
-      "sha256": "3a8c0d32eb428cbaf1cc9a19c081f1072cebb1b158075c029dea82267c7f9045"
+      "size": 20184,
+      "sha256": "b8002a5bc8fb17e9d7830e6a79eac104a6a359ca5d7898f56503fa1c92101598"
     },
     "tests/contracts/test_session_lifecycle.py": {
       "kind": "file",
       "mode": 420,
-      "size": 17653,
-      "sha256": "e6b8c6803d71d793a6f74f06571f528464211ac9de40b5fca44ab66f8e703ff1"
+      "size": 18680,
+      "sha256": "35f09b8ff88f5141ad05ab9f06939fc852426e4a9434fde2d9b7f56d01472fc2"
     }
   },
   "sdk_relative_files": [
@@ -224,14 +224,14 @@
       "tests/ffi_session_progress.c": {
         "kind": "file",
         "mode": 420,
-        "size": 10494,
-        "sha256": "b624b86e165cd8cd2cdc82e838195b14976f9d59147952285eb2af055c28356d"
+        "size": 10666,
+        "sha256": "629b0aab1276538e52592dd877db0cc52df269efcfa0b1919a69b6392579bb96"
       },
       "tests/contracts/test_session_progress.py": {
         "kind": "file",
         "mode": 420,
-        "size": 18140,
-        "sha256": "3e9653a2b5dd482c5d75a7c19c03c5e4bfaf53e6f758cee1acddd7e3e22992fe"
+        "size": 18119,
+        "sha256": "eb452136777393492a364d3ca69fd710f234a5ceb04969f31844463b241ce4d5"
       }
     },
     "sdk_relative_files": [

@@ -484,7 +484,17 @@ def _local_normal_admission(path, expected_sha, root, destination=None, env_file
     path=Path(path);before=binding(path)
     require(re.fullmatch('[0-9a-f]{64}',expected_sha) is not None and
             before['sha256']==expected_sha, 'P00 local admission hash')
-    data=read(path)
+    private(path)
+    named=path.lstat()
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW)
+    with os.fdopen(fd,'rb') as stream:
+        opened=os.fstat(stream.fileno());raw=stream.read(1024*1024+1)
+        after=os.fstat(stream.fileno())
+    identity=lambda s:(s.st_dev,s.st_ino,s.st_uid,s.st_mode,s.st_nlink,s.st_size,s.st_mtime_ns,s.st_ctime_ns)
+    require(identity(named)==identity(opened)==identity(after)==identity(path.lstat()) and
+            len(raw)<=1024*1024 and len(raw)==before['bytes'] and
+            hashlib.sha256(raw).hexdigest()==expected_sha, 'P00 local admission body changed')
+    data=json.loads(raw)
     require(type(data) is dict and set(data)=={
         'schema','purpose','owner_root','source_root','destination','environment_file',
         'caller_pid','nonce','head','tools','entrypoint'}, 'P00 local admission shape')

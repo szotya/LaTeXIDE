@@ -288,7 +288,7 @@ def validate_lifecycle_result(root, result_path, run_id, source_sha256):
         checked(row)
     normal = read(checked(proof["normal_receipt"])); validate_normal_shape(normal)
     lifecycle = read(checked(proof["lifecycle_receipt"]))
-    checked(lifecycle["compiler"]); checked(lifecycle["linker"])
+    normal_role_reader(root).validate_linker(checked(lifecycle["compiler"]),lifecycle["linker"])
     validate_sdk(read(checked(lifecycle["sdk_closure"])))
     for witness in normal["compiler_witnesses"]:
         data = read(checked(witness)); require(data["exit"] == 0 and data["child_wait_reaped"] is True and "--test" not in data["actual_argv"], "P03 retained compiler changed")
@@ -302,7 +302,7 @@ def validate_lifecycle_result(root, result_path, run_id, source_sha256):
             command["parent_pid"] == proof["actual_runner_pid"] and command["pid"] > 0, "P03 retained C compile failed")
     checked(command["stdout"]); checked(command["stderr"]); checked(compiled["image"])
     require(compiled["library"] == lifecycle["library"] and compiled["source"] == lifecycle["source"], "P03 compiled normal/source changed")
-    require(all(row["image"] == compiled["image"]["pin"] and row["argv"][0] == compiled["image"]["path"] for row in actual["case_results"]), "P03 wrong actual C image")
+    require(all(row["image"] == compiled["image"]["pin"] and case_argv(row)[0] == compiled["image"]["path"] for row in actual["case_results"]), "P03 wrong actual C image")
     guards = read(checked(proof["guards_stdout"])); require(guards["status"] == "EXPECTED_REFUSAL" and guards["product_children"] == 0 and
         [r["guard"] for r in guards["inert_guards"]] == list(GUARDS) and all(r["status"] == "EXPECTED_REFUSAL" and r["product_children"] == 0 for r in guards["inert_guards"]), "P03 required inert refusals")
     return {"actual_cases": 3, "inert_guards": 6, "Rust_methods": 0, "normal_cfgfalse": True, "internal_read_accept_dispatch": "UNOBSERVED"}
@@ -410,7 +410,9 @@ def frozen_progress_normal(root, path, expected_sha, origin):
     origin = Path(origin).resolve(strict=True)
     source = checked(original["source_freeze"]); frozen = read(source)
     current = product_map(root)
-    expected = {n: p for n, p in frozen.items() if n in current}
+    expected = {n: p for n, p in frozen.items() if n in {"Cargo.toml","Cargo.lock","rust-toolchain.toml"} or
+                (Path(n).parts[0:1]==("crates",) and Path(n).suffix in {".rs",".toml"} and
+                 not {"target",".local"}.intersection(Path(n).parts))}
     require(set(expected) == set(current) and expected == current, "P03 GREEN compiled product differs")
     closure_path = checked(original["compiled_source_closure"]); closure = read(closure_path)
     require(closure["source_freeze"] == original["source_freeze"] and closure["inputs"] and
@@ -575,6 +577,16 @@ def archive_architecture(path):
     return {"archive":path,"archive_MachO_members":rows}
 
 
+def case_argv(row):
+    argv=row.get("argv")
+    require(type(argv) is list and len(argv)==5 and all(type(v) is str for v in argv),"P03 malformed case command")
+    return argv
+
+
+def progress_fixture_metadata(path):
+    return Path(path).lstat(), os.geteuid()
+
+
 def validate_progress_cases(actual, nonce, parent, image):
     require(actual.get("status")=="PASS" and actual.get("selected")==list(PROGRESS_CASES) and
             actual.get("actual_cases")==2 and len(actual.get("case_results",[]))==2 and
@@ -583,8 +595,8 @@ def validate_progress_cases(actual, nonce, parent, image):
             "P03 progress exact maintained case roster")
     rows=actual["case_results"];require(len({r["pid"] for r in rows})==2,"P03 progress duplicate child")
     for case,row in zip(PROGRESS_CASES,rows):
-        project=Path(row["argv"][2]);metadata=project.lstat()
-        require(stat.S_ISDIR(metadata.st_mode) and metadata.st_uid==os.geteuid() and
+        argv=case_argv(row);project=Path(argv[2]);metadata,owner=progress_fixture_metadata(project)
+        require(stat.S_ISDIR(metadata.st_mode) and metadata.st_uid==owner and
                 stat.S_IMODE(metadata.st_mode)==0o700 and project.name==case+"-"+nonce,"P03 own progress project")
         require(row["argv"]==[image["path"],case,str(project),nonce,str(parent)] and row["parent_pid"]==parent and
                 row["exit"]==0 and row["timeout"] is False and row["wait_reaped"] is True and row["nonce"]==nonce and
@@ -596,8 +608,8 @@ def validate_progress_cases(actual, nonce, parent, image):
         validate_progress_observation(obs,case,row["pid"],parent,nonce)
         require(set(row["fixture"])=={"main.tex","NONCE"},"P03 exact maintained fixture files")
         for name,expected in row["fixture"].items():
-            path=project/name;s=path.lstat()
-            require(stat.S_ISREG(s.st_mode) and s.st_uid==os.geteuid() and s.st_nlink==1 and
+            path=project/name;s,owner=progress_fixture_metadata(path)
+            require(stat.S_ISREG(s.st_mode) and s.st_uid==owner and s.st_nlink==1 and
                     stat.S_IMODE(s.st_mode)==0o600 and pin(path)==expected,"P03 maintained fixture identity")
         require((project/"NONCE").read_bytes()==nonce.encode("ascii"),"P03 fixture nonce bytes")
     return rows
@@ -686,6 +698,18 @@ def run_progress(args):
     print(json.dumps({"status":"PASS_STANDARD_PROGRESS_INGRESS","actual_cases":2,"inert_refusals":6,"Rust_builds":0,"C11_links":1,"result":str(args.result)}))
 
 
+def linkmap_has_archive(raw, archive):
+    # ld64 Object files records: [index] /exact/archive.a(member.o).
+    section=False
+    for line in raw.splitlines():
+        if line==b"# Object files:":section=True;continue
+        if section and line.startswith(b"#"):section=False
+        if not section:continue
+        match=re.fullmatch(rb"\[\s*[0-9]+\] (.*)\([^()\r\n]+\)",line)
+        if match and match[1]==os.fsencode(archive):return True
+    return False
+
+
 def validate_progress_result(root,result_path,run_id,source_sha256):
     result=read(result_path);validate_progress_summary(result)
     require(result["verification_run_id"]==run_id and result["source_sha256"]==source_sha256 and
@@ -709,7 +733,8 @@ def validate_progress_result(root,result_path,run_id,source_sha256):
     for n in [PROGRESS_RUNNER,PROGRESS_CONSUMER,RUNNER,CONSUMER,"include/latexide_core.h"]:
         require(pin(view/n)==pin(Path(root)/n),"P03 current consumed carrier component")
     require(proof["maintained_runner"]==record(view/PROGRESS_RUNNER),"P03 maintained entry identity")
-    checked(proof["interpreter"]);checked(receipt["compiler"]);checked(receipt["linker"])
+    checked(proof["interpreter"])
+    normal_role_reader(root).validate_linker(checked(receipt["compiler"]),receipt["linker"])
     compiled=read(checked(proof["C_binding"]));command=compiled["compile"]
     require(command["exit"]==0 and command["timeout"] is False and command["wait_reaped"] is True and
         command["parent_pid"]==proof["actual_runner_pid"] and 0<=command["end_ns"]-command["start_ns"]<=60_000_000_000 and
@@ -718,7 +743,7 @@ def validate_progress_result(root,result_path,run_id,source_sha256):
     checked(command["stdout"]);checked(command["stderr"]);checked(compiled["image"])
     work=Path(receipt["execution"]["work_root"])
     require(pin(work/"caller.d")==compiled["depfile"] and pin(work/"caller.linkmap")==compiled["linkmap"] and
-        receipt["library"]["path"].encode() in (work/"caller.linkmap").read_bytes(),"P03 raw linkmap exact normal archive")
+        linkmap_has_archive((work/"caller.linkmap").read_bytes(),receipt["library"]["path"]),"P03 raw linkmap exact normal archive")
     regular,links=progress.sdk_inputs(lc,receipt)
     allowed={receipt[k]["path"]:receipt[k]["pin"] for k in ["consumer","lifecycle_consumer","header"]}
     allowed.update(regular);allowed.update({n:r["link"] for n,r in links.items()})
@@ -727,6 +752,7 @@ def validate_progress_result(root,result_path,run_id,source_sha256):
     require(deps and set(deps)==set(compiled["dependencies"]) and all(n in allowed and allowed[n]==compiled["dependencies"][n] for n in deps),"P03 exact maintained C dependency set")
     for n in deps:
         if n not in links:require(pin(n)==allowed[n],"P03 current consumed C dependency")
+    require(proof["nonce"]==receipt["execution"]["nonce"]==compiled["nonce"],"P03 receipt/compile/case nonce mismatch")
     actual=read(checked(proof["actual_result"]));validate_progress_cases(actual,proof["nonce"],proof["actual_runner_pid"],compiled["image"])
     require(actual["parent_pid"]==proof["actual_runner_pid"] and receipt["execution"]["parent_pid"]==proof["actual_runner"]["parent_pid"],"P03 exact maintained launcher parent")
     checked(proof["actual_runner"]["stdout"]);checked(proof["actual_runner"]["stderr"])
