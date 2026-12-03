@@ -171,3 +171,10 @@ canonical test target and normal libraries. Preserve the original guard FAIL
 and any pre-compiler harness failure; count every Cargo attempt. Re-run only
 the affected binding locally, keep the other pins byte-identical, and require
 a new complete exact-HEAD hosted gate before merge.
+
+
+## Maintained bibliography workflow test admission
+
+Keep default Cargo entry and explicit private-proof entry distinct. A normal Mac test owns its canonical0700 fixture and32hex nonce, binds the actual image/module bytes/current PID and parent, and retains a bounded joined watchdog. If any explicit proof field or compiled proof field is supplied, require the complete valid bundle; invalid encoding is an error, never absence. Do not silently substitute an empty nonce, source, fallback directory or skip. The two test families use separate owned contexts and retain the original business/history/source-save/refusal assertions.
+
+Integrate only the owned P12 delta onto current main, retaining Session/lifetime/StopJoin registrations and latest documentation. Normal library and cfg(test) image roles are separate. If source bytes match but frozen private modes differ, emit a fresh normal Core; rebuild existing normal dependents as needed to bind that current Core instead of substituting an old archive. Test-only entry changes do not justify replaying a successful unchanged normal-product cohort; record exact compiled-subset equivalence and the new changed-entry cohort separately. CI source pins require external caller/commit authority and preserve every other guard. See `docs/implementation-progress.md` for the2026-12-03 command/results and remaining platform/hosted/review gates.

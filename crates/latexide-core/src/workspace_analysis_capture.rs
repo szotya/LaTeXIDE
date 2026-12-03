@@ -6,7 +6,7 @@
 use super::Workspace;
 use crate::services::vfs::{
     ObservationProducer, OverlayObservation,
-    filesystem::{BoundedFilesystemProducer, HostOverlays, TraversalLimits},
+    filesystem::{BoundedFilesystemProducer, FileSelection, HostOverlays, TraversalLimits},
 };
 use crate::{CoreError, Result, MAX_FILE_BYTES, contracts::{
     SnapshotFile, SnapshotLimits, WorkspaceSnapshot, vfs::VfsError,
@@ -93,8 +93,9 @@ impl Workspace {
     /// the observed bytes only. Read-only analysis must tolerate that contract;
     /// edits use retained-document `transaction_snapshot` under the owner borrow.
     /// This API is not compiler-input, edit, Save or cross-file consistency authority.
-    /// The P04 producer reads all regular files before projection:
-    /// unsupported binary/nontext assets therefore refuse the WHOLE capture.
+    /// The P04 producer traverses and identity-checks every object, but reads
+    /// only AnalysisSources payloads. Selected UTF8/logical-text/quota guards
+    /// and skipped-object identity/confinement/traversal checks remain intact.
     pub fn analysis_snapshot(&mut self) -> Result<WorkspaceSnapshot> {
         self.analysis_snapshot_with_limits(&defaults())
     }
@@ -104,7 +105,7 @@ impl Workspace {
             return Err(CoreError::new("analysis_outside_root","Workspace project identity changed"));
         }
         let (observation,receipt)={
-            let producer=BoundedFilesystemProducer::new(self.root.clone(),DirtyHost(self),TraversalLimits::default()).map_err(error)?;
+            let producer=BoundedFilesystemProducer::new_with_selection(self.root.clone(),DirtyHost(self),TraversalLimits::default(),FileSelection::AnalysisSources).map_err(error)?;
             let observation=producer.observe(&limits).map_err(error)?;
             let receipt=producer.last_capture().map_err(error)?;
             (observation,receipt)

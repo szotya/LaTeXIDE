@@ -27,3 +27,12 @@ impl BibliographyPort for LocalBibliographyProvider {
 pub fn inspect_bibliography(source: &str) -> BibliographyReport {
     parse_bibliography(source).report().clone()
 }
+
+// Explicit bounded readonly local-text import preview; no apply authority.
+pub mod import_preview;
+
+// Immutable lossless append plans; internal Rust surface, no Runtime/apply API.
+pub mod import_plan;
+
+// Explicit readonly same-field literal crossref value; no edit authority.
+pub mod crossref_value_view;

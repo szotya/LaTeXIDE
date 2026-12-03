@@ -12,6 +12,12 @@ pub(crate) mod analysis_capture;
 #[path = "runtime_bibliography.rs"]
 pub(crate) mod bibliography;
 
+#[path = "runtime_bibliography_import.rs"]
+pub(crate) mod bibliography_import;
+
+#[path = "runtime_bibliography_crossref_values.rs"]
+pub(crate) mod bibliography_crossref_values;
+
 #[path = "runtime_outline.rs"]
 pub(crate) mod outline;
 
