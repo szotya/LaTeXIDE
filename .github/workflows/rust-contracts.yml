@@ -128,7 +128,9 @@ jobs:
           python - <<'PY'
           import json
           import re
+          import sys
           from pathlib import Path
+          sys.stdout.reconfigure(encoding="utf-8", errors="strict")
           root = Path.cwd().resolve()
           report = root / '.local/p00-verification/report.json'
           if report.is_file():
