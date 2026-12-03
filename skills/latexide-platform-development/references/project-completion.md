@@ -181,3 +181,6 @@ Integrate only the owned P12 delta onto current main, retaining Session/lifetime
 
 
 Treat maintained default P12 fixture roots as retained verification output, not disposable per-test scratch: the independent qualifier reads `ENTRY.json` and the complete generated project/recovery tree after test-process exit. Retain them through proof admission and cold readback. The enclosing caller/run owns the temporary-root lifecycle; local runs can use a fresh owned per-run temporary directory and archive it before authorized cleanup. The test entry must not delete an explicit-proof directory or another run's files, and this preservation policy does not grant filesystem/edit/Save authority.
+
+
+For AnalysisSources compatibility, distinguish excluded asset payloads from malformed selected source bytes. A retained bibliography regression should first prove a PNG can coexist with the full selected-source preview, then require whole-capture refusal for the same invalid bytes in a selected `.tex` file. Keep both preview/completion error codes, unchanged memory/history/physical bytes and the original discovery/count guards. A source/test-only fixture correction needs current hosted evidence; old unit-image results are component evidence, not a fresh result for the changed whole image.

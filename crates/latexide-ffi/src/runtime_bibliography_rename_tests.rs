@@ -397,19 +397,28 @@ fn ra13_binary_asset_refusal_explains_text_only_capture() {
     let asset = f.root.join("project/figure.png"); let bytes = [0x89, b'P', b'N', b'G', 0, 0xff];
     fs::write(&asset, bytes).unwrap();
     let service = RuntimeCiteCompletion::new(&owner); let before = state(&owner); let disk = f.disk();
+    // AnalysisSources excludes image payloads, while still traversing and
+    // identity-checking them. A valid selected source set must remain usable.
+    let preview = service.preview_bib_rename("old", "renamed").unwrap();
+    assert_eq!(preview.edits().len(), 3); drop(preview);
+    unchanged(&f, &owner, &before, &disk); assert_eq!(fs::read(&asset).unwrap(), bytes);
+    // Invalid bytes in an eligible TeX source still refuse the whole capture.
+    let selected = f.root.join("project/invalid.tex");
+    fs::write(&selected, bytes).unwrap();
     match error(service.preview_bib_rename("old", "renamed")) {
         RuntimeBibRenameError::Runtime(e) => {
             assert_eq!(e.code, "analysis_incomplete");
             assert!(e.message.contains("text-only project root") && e.message.contains("binary/non-text assets"));
         }
-        other => panic!("whole binary-asset refusal required, got {other:?}"),
+        other => panic!("whole selected-source refusal required, got {other:?}"),
     }
     let e = match service.prepare("main.tex", 1, 9, "old") {
-        Err(e) => e, Ok(_) => panic!("binary asset cannot produce a completion token"),
+        Err(e) => e, Ok(_) => panic!("invalid selected source cannot produce a completion token"),
     };
     assert_eq!(e.code, "analysis_incomplete"); assert!(e.message.contains("binary/non-text assets"));
     unchanged(&f, &owner, &before, &disk); assert_eq!(fs::read(asset).unwrap(), bytes);
-    f.record("PNG=whole_refusal;preview_and_completion_diagnostic_explains_unsupported_asset_class;no_fake_successful_capture;memory_history_disk_unchanged".into());
+    assert_eq!(fs::read(selected).unwrap(), bytes);
+    f.record("PNG=excluded_payload;selected_invalid_TeX=whole_refusal;preview_and_completion_typed_diagnostic;memory_history_disk_unchanged".into());
 }
 #[cfg(target_os = "macos")]
 #[test]
