@@ -83,11 +83,14 @@ batch construction. Preflight the projected text with the retained physical
 BOM/line-ending metadata and the normal shared Document encoder before issuing
 a rename token; keep the apply-time size check.
 
-Current P04 capture requires a text-only root, including unrelated assets. Keep
-binary/non-text capture failure whole; explain this requirement and the original
-producer refusal. The current error API does not expose an exact offending path.
-Do not add a weaker post-failure reader or a successful filtered/model snapshot
-for diagnostics. Distinguish ordinary tracked HEAD inventory (nonempty required)
+Historical P04 capture before AnalysisSources required a text-only root,
+including unrelated assets. Current analysis selects only `tex/ltx/sty/cls/bib`
+payloads, while traversing and identity-checking every object. Unrelated PNG/PDF
+payloads do not invalidate that selected-source observation. Malformed selected
+source bytes still refuse the whole capture; preserve the original producer
+refusal. The current error API does not expose an exact offending path. Do not
+add a weaker post-failure reader or synthesize a filtered/model success for
+diagnostics. Distinguish ordinary tracked HEAD inventory (nonempty required)
 from a staged deletion-only ACMR delta (no surviving content to scan), retaining
 real-root and Git-error guards for both.
 
