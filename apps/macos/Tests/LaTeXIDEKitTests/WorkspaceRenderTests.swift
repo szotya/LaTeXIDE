@@ -19,8 +19,22 @@ final class WorkspaceRenderTests: XCTestCase {
         let store = WorkspaceStore(); store.open(project)
         XCTAssertNil(store.failure)
         store.select("chapters/modell.tex"); store.select("references.bib"); store.select("main.tex")
-        // Controlled presentation uses an actual separately compiled demo PDF/log.
-        store.pdf = URL(fileURLWithPath: build["pdf_path"] as! String)
+        // Controlled fixture, not a Runtime completion: copy the explicitly
+        // supplied real demo PDF into a fresh own generation and admit the same
+        // immutable snapshot used by production preview/count. A seeded URL
+        // alone no longer provides a document to NativePDF.
+        let operation = "controlled-demo-" + UUID().uuidString
+        let generation = project.resolvingSymlinksInPath().appendingPathComponent(".latexide/builds/\(operation)")
+        try FileManager.default.createDirectory(at: generation, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: generation) }
+        let pdf = generation.appendingPathComponent("main.pdf")
+        try Data(contentsOf: URL(fileURLWithPath: build["pdf_path"] as! String)).write(to: pdf)
+        let request = try CompiledDocumentRequest(workspace: store.compiledDocumentWorkspace,
+            root: project, operation: operation, path: pdf.path)
+        let artifact = try CompiledDocumentArtifact.load(request)
+        store.operation = operation; store.compiledDocumentArtifact = artifact
+        store.compiledDocumentCountState = artifact.countFailure.map { .unavailable($0) } ?? .ready
+        store.pdf = artifact.identity.request.url
         store.buildState = build["state"] as! String
         store.buildLog = build["log"] as! String
         store.bottomPanel = .problems

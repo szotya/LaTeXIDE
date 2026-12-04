@@ -19,6 +19,12 @@ import Observation
     var buildLog = ""
     var pdf: URL?
     var pdfIsOld = false
+    var compiledDocumentArtifact: CompiledDocumentArtifact?
+    var compiledDocumentCountState: CompiledDocumentCountState = .noPDF
+    @ObservationIgnored var compiledDocumentWorkspace = UUID()
+    @ObservationIgnored var compiledDocumentRequest: CompiledDocumentRequest?
+    @ObservationIgnored var compiledDocumentRequestIsStale = false
+    @ObservationIgnored var compiledDocumentTask: Task<Void, Never>?
     var sessionPath = ""
     var isComposing = false
     var presentedTabs: [EditorTabPresentation] = []
@@ -113,7 +119,7 @@ import Observation
             }
             runtime = candidate; root = url; files = all; cachedProjectNodes = ProjectNode.tree(files: all); selection = nil; text = ""; revision = 0; completionIndexStatus = nil
             tabs = []; retainedDocuments = []; editorStates = [:]; diagnostics = []; navigation = nil; navigationNotice = nil; lastPollKey = ""; reportedBuildState = ""
-            operation = nil; pdf = nil; buildState = ""; buildLog = ""; failure = nil
+            operation = nil; resetCompiledDocument(); buildState = ""; buildLog = ""; failure = nil
             if let compiler = Bundle.main.resourceURL?.appendingPathComponent("texlive/bin/universal-darwin/latexmk"), FileManager.default.fileExists(atPath: compiler.path) {
                 _ = try candidate.call("configure_compiler", ["compiler_path": compiler.path,
                     "cache_directory": url.appendingPathComponent(".latexide/texlive-cache").path,
@@ -255,8 +261,7 @@ import Observation
         let nextDirty = info["dirty"] as! Bool
         if dirty != nextDirty { dirty = nextDirty }
         if composition { isComposing = false }
-        let oldPDF = pdf != nil
-        if pdfIsOld != oldPDF { pdfIsOld = oldPDF }
+        markCompiledDocumentStale()
         try refreshInfo()
     }
     func beginComposition() -> Bool {
@@ -287,7 +292,7 @@ import Observation
         perform {
             guard let runtime else { return }
             operation = try runtime.call("request_build", ["main_file": mainFile])["id"] as? String
-            buildState = "queued"; pdfIsOld = pdf != nil; bottomPanel = .output; lastPollKey = ""
+            buildState = "queued"; beginCompiledDocumentBuild(); bottomPanel = .output; lastPollKey = ""
         }
     }
     func cancel() { perform { if let runtime, let operation { _ = try runtime.call("cancel_build", ["id": operation]) } } }
@@ -309,13 +314,9 @@ import Observation
                 if buildState != nextState { buildState = nextState }; if buildLog != nextLog { buildLog = nextLog }
                 let nextDiagnostics = (status["diagnostics"] as? [[String: Any]] ?? []).enumerated().map { CompilerDiagnostic(index: $0.offset, data: $0.element) }
                 if diagnostics != nextDiagnostics { diagnostics = nextDiagnostics }
-                if buildState == "succeeded", let path = status["pdf_path"] as? String {
-                    let next = URL(fileURLWithPath: path); if pdf != next { pdf = next }
-                }
-                let old = pdf != nil && (buildState != "succeeded" || status["stale"] as? Bool == true)
-                if pdfIsOld != old { pdfIsOld = old }
+                receiveCompiledDocumentBuildStatus(status)
             }
-        } catch { failure = error.localizedDescription }
+        } catch { failure = error.localizedDescription; compiledDocumentObservationFailed() }
     }
     public func requestTermination() -> Bool {
         guard confirmLeavingWorkspace() else { return false }

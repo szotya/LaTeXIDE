@@ -19,7 +19,7 @@ import PDFKit
     func fit() { view?.autoScales = true; update() }
 }
 private struct NativePDF: NSViewRepresentable {
-    let url: URL?
+    let artifact: CompiledDocumentArtifact?
     let theme: ResolvedTheme
     @ObservedObject var controls: PDFControls
     func makeCoordinator() -> Coordinator { Coordinator(controls) }
@@ -30,12 +30,16 @@ private struct NativePDF: NSViewRepresentable {
         return view
     }
     func updateNSView(_ view: PDFView, context: Context) {
-        if view.document?.documentURL != url { view.document = url.flatMap { PDFDocument(url: $0) }; view.autoScales = true }
+        if context.coordinator.identity != artifact?.identity {
+            view.document = artifact.flatMap { PDFDocument(data: $0.data) }; view.autoScales = true
+            context.coordinator.identity = artifact?.identity
+        }
         view.backgroundColor = theme.ns("panel")
         DispatchQueue.main.async { controls.update() }
     }
     @MainActor final class Coordinator {
         let controls: PDFControls
+        var identity: CompiledDocumentArtifact.Identity?
         var tokens: [NSObjectProtocol] = []
         init(_ controls: PDFControls) { self.controls = controls }
         deinit { for token in tokens { NotificationCenter.default.removeObserver(token) } }
@@ -72,7 +76,7 @@ struct PDFPanel: View {
                 IDEIconButton(symbol: "arrow.up.left.and.arrow.down.right", label: "PDF ablakhoz igazítása", size: 24) { controls.fit() }.disabled(store.pdf == nil)
             }.foregroundStyle(theme.ui("secondary")).padding(.horizontal, 8).frame(height: 30).background(theme.ui("editor"))
             Rectangle().fill(theme.ui("border")).frame(height: 1)
-            if store.pdf != nil { NativePDF(url: store.pdf, theme: theme, controls: controls) }
+            if store.pdf != nil { NativePDF(artifact: store.compiledDocumentArtifact, theme: theme, controls: controls) }
             else {
                 VStack(spacing: 13) {
                     Image(systemName: "doc.richtext").font(.system(size: 32, weight: .ultraLight)).foregroundStyle(theme.ui("secondary"))
