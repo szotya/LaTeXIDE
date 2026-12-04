@@ -13,18 +13,20 @@ extension WorkspaceStore {
     func resetCompiledDocument() {
         compiledDocumentTask?.cancel(); compiledDocumentTask = nil
         compiledDocumentWorkspace = UUID(); compiledDocumentRequest = nil
-        compiledDocumentRequestIsStale = false
+        compiledDocumentRequestIsStale = false; compiledDocumentLocallyStaleOperation = nil
         compiledDocumentArtifact = nil; compiledDocumentCountState = .noPDF
         pdf = nil; pdfIsOld = false
     }
 
     func beginCompiledDocumentBuild() {
         compiledDocumentTask?.cancel(); compiledDocumentTask = nil
-        compiledDocumentRequest = nil; compiledDocumentCountState = .building
+        compiledDocumentRequest = nil; compiledDocumentRequestIsStale = false
+        compiledDocumentLocallyStaleOperation = nil; compiledDocumentCountState = .building
         pdfIsOld = pdf != nil
     }
 
     func compiledDocumentObservationFailed() {
+        lastPollKey = "" // Let the next successful unchanged poll recover.
         compiledDocumentTask?.cancel(); compiledDocumentTask = nil; compiledDocumentRequest = nil
         compiledDocumentCountState = .unavailable(.observation); pdfIsOld = pdf != nil
     }
@@ -61,20 +63,21 @@ extension WorkspaceStore {
             compiledDocumentTask?.cancel(); compiledDocumentTask = nil; compiledDocumentRequest = nil
             compiledDocumentCountState = .unavailable(.invalidArtifact); pdfIsOld = pdf != nil; return
         }
+        let invalidated = stale || compiledDocumentLocallyStaleOperation == operation
         if compiledDocumentArtifact?.identity.request == request {
-            compiledDocumentCountState = compiledDocumentArtifact?.countFailure.map { .unavailable($0) } ?? (stale ? .stale : .ready)
-            pdfIsOld = stale
+            compiledDocumentCountState = compiledDocumentArtifact?.countFailure.map { .unavailable($0) } ?? (invalidated ? .stale : .ready)
+            pdfIsOld = invalidated
             return // Same validated digest/bytes, irrespective of active tab/revision.
         }
         if compiledDocumentRequest == request {
-            compiledDocumentRequestIsStale = stale
-            if stale && compiledDocumentTask != nil { compiledDocumentCountState = .stale }
-            pdfIsOld = stale || pdf != nil
+            compiledDocumentRequestIsStale = compiledDocumentRequestIsStale || invalidated
+            if compiledDocumentRequestIsStale && compiledDocumentTask != nil { compiledDocumentCountState = .stale }
+            pdfIsOld = compiledDocumentRequestIsStale || pdf != nil
             return // In-flight or failed measurement; never rescan on tab changes.
         }
         compiledDocumentTask?.cancel()
-        compiledDocumentRequest = request; compiledDocumentRequestIsStale = stale; compiledDocumentCountState = .loading
-        pdfIsOld = stale || pdf != nil
+        compiledDocumentRequest = request; compiledDocumentRequestIsStale = invalidated; compiledDocumentCountState = .loading
+        pdfIsOld = invalidated || pdf != nil
         compiledDocumentTask = Task { [weak self] in
             let result = await Task.detached(priority: .utility) { () -> Result<CompiledDocumentArtifact, CompiledDocumentCountFailure> in
                 do { return .success(try CompiledDocumentArtifact.load(request)) }
@@ -99,6 +102,7 @@ extension WorkspaceStore {
     }
 
     func markCompiledDocumentStale() {
+        compiledDocumentLocallyStaleOperation = operation
         pdfIsOld = pdf != nil
         compiledDocumentRequestIsStale = true
         if compiledDocumentCountState == .ready || compiledDocumentCountState == .loading {

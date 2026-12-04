@@ -12,7 +12,10 @@ import XCTest
 /// Build-status arrival is an adapter fixture; source switching/editing enters
 /// the genuine Store/Runtime. No app, window, NSApp.run or model is started.
 enum CompiledDocumentCountControls {
-    struct Failure: Error, CustomStringConvertible { let description: String }
+    struct Failure: Error, CustomStringConvertible, LocalizedError {
+        let description: String
+        var errorDescription: String? { description }
+    }
     static func require(_ value: @autoclosure () throws -> Bool, _ message: String) throws {
         guard try value() else { throw Failure(description: message) }
     }
@@ -88,6 +91,11 @@ enum CompiledDocumentCountControls {
             try require(store.compiledDocumentCountPresentation.state == .noPDF && store.compiledDocumentCountPresentation.count == nil, "No-build state fabricated zero")
             try await arrive(store, root, "first", fixturePDF)
             let identity = store.compiledDocumentArtifact!.identity
+            store.lastPollKey = "first|succeeded|retained" // Cache-hint fixture, not Runtime authority.
+            store.compiledDocumentObservationFailed() // Same hook called by the real poll catch.
+            try require(store.lastPollKey.isEmpty && store.compiledDocumentCountPresentation.state == .unavailable(.observation), "Observation failure kept the poll cache key")
+            store.receiveCompiledDocumentBuildStatus(status(store, root, "first"))
+            try require(store.compiledDocumentArtifact?.identity == identity && store.compiledDocumentCountPresentation.count == 9, "Unchanged successful observation could not recover the retained count")
             for (wire, expected) in [("queued", CompiledDocumentCountState.building), ("running", .building), ("failed", .failed), ("cancelled", .cancelled), ("timed_out", .timedOut)] {
                 var row = status(store, root, "first"); row["state"] = wire
                 store.receiveCompiledDocumentBuildStatus(row)
@@ -111,6 +119,7 @@ enum CompiledDocumentCountControls {
             try prepare(store, root, "first", fixturePDF)
             store.receiveCompiledDocumentBuildStatus(status(store, root, "first"))
             store.markCompiledDocumentStale() // Actual local edit uses this same hook.
+            store.receiveCompiledDocumentBuildStatus(status(store, root, "first")) // Older in-flight stale=false.
             await store.compiledDocumentTask?.value
             try require(store.compiledDocumentCountPresentation.state == .stale && store.compiledDocumentCountPresentation.count == nil, "Late count overwrote a newer stale state")
             try prepare(store, root, "second", fixturePDF)
@@ -124,6 +133,17 @@ enum CompiledDocumentCountControls {
             try require(store.compiledDocumentArtifact?.identity.request.workspace == store.compiledDocumentWorkspace && store.compiledDocumentCountPresentation.count == 9, "New workspace generation could not measure same operation bytes")
             try store.edit(range: NSRange(location: store.text.utf16.count, length: 0), replacement: "!")
             try require(store.dirty && store.compiledDocumentCountPresentation.count == nil && store.compiledDocumentCountPresentation.state == .stale, "Actual Runtime edit retained a current PDF count")
+            store.save() // Saving cannot make a PDF built before this edit current.
+            try require(store.failure == nil && !store.dirty, "Explicit Save of the actual edit failed")
+            store.receiveCompiledDocumentBuildStatus(status(store, root, "second"))
+            try require(store.pdfIsOld && store.compiledDocumentCountPresentation.count == nil && store.compiledDocumentCountPresentation.state == .stale, "Cached stale=false revived a locally invalidated PDF after Save")
+            store.undo()
+            try require(store.failure == nil && store.dirty && store.canRedo, "Shared Undo after Save failed")
+            store.receiveCompiledDocumentBuildStatus(status(store, root, "second"))
+            try require(store.compiledDocumentCountPresentation.count == nil && store.compiledDocumentCountPresentation.state == .stale, "Undo cleared the operation's local invalidation")
+            store.beginCompiledDocumentBuild()
+            try await arrive(store, root, "third", fixturePDF)
+            try require(store.compiledDocumentCountPresentation.count == 9 && !store.pdfIsOld, "New build did not clear the old operation's invalidation")
             observeStore("late_completion_reset_edit", store, root)
         }
     }
@@ -137,6 +157,15 @@ enum CompiledDocumentCountControls {
         try fixturePDF.write(to: expected)
         let good = try CompiledDocumentRequest(workspace: UUID(), root: root, operation: "generation", path: expected.path)
         try require(try CompiledDocumentArtifact.load(good).identity.sha256 == fixtureSHA256, "Positive authorized generation rejected")
+        let alias = root.deletingLastPathComponent().appendingPathComponent(root.lastPathComponent + "-alias")
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: root)
+        defer { try? FileManager.default.removeItem(at: alias) }
+        for spelling in [alias.appendingPathComponent(".latexide/builds/generation/main.pdf").path,
+                         expected.resolvingSymlinksInPath().path] {
+            let request = try CompiledDocumentRequest(workspace: good.workspace, root: alias, operation: "generation", path: spelling)
+            let artifact = try CompiledDocumentArtifact.load(request)
+            try require(request.url == good.url && artifact.identity.sha256 == fixtureSHA256 && artifact.data == fixturePDF && artifact.count?.excludingWhitespace == 9, "Own project alias changed PDF/count identity")
+        }
         for path in [root.appendingPathComponent("main.pdf").path, root.appendingPathComponent(".latexide/builds/other/main.pdf").path, "main.pdf"] {
             do { _ = try CompiledDocumentRequest(workspace: UUID(), root: root, operation: "generation", path: path); throw Failure(description: "Arbitrary/stale generation PDF admitted") }
             catch is CompiledDocumentCountFailure { }
@@ -205,7 +234,10 @@ enum CompiledDocumentCountControls {
         try main.write(to: root.appendingPathComponent("main.tex"), atomically: false, encoding: .utf8)
         try chapter.write(to: root.appendingPathComponent("chapter.tex"), atomically: false, encoding: .utf8)
         try "FG\n".write(to: root.appendingPathComponent("nested.tex"), atomically: false, encoding: .utf8)
-        var store: WorkspaceStore? = WorkspaceStore()
+        // This fixture injects build-status DTOs, not Runtime build jobs. Keep
+        // the genuine Runtime/Session while preventing timer queries for those
+        // synthetic operation IDs from racing asynchronous PDF extraction.
+        var store: WorkspaceStore? = WorkspaceStore(automaticallyPoll: false)
         store!.open(root)
         do {
             try require(store!.failure == nil && store!.selection == "main.tex", "Actual Runtime project failed: \(store!.failure ?? "missing selection")")

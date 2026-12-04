@@ -69,10 +69,14 @@ struct CompiledDocumentRequest: Equatable, Sendable {
         let url = URL(fileURLWithPath: path).standardizedFileURL
         let directory = root.resolvingSymlinksInPath().appendingPathComponent(".latexide/builds", isDirectory: true)
             .appendingPathComponent(operation, isDirectory: true)
+        // Permit an alias in the selected project root, but not a redirected
+        // generation directory or a symlink at the PDF leaf.
+        let parent = url.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
+        let artifact = parent.appendingPathComponent(url.lastPathComponent).standardizedFileURL
         guard path.hasPrefix("/"), url.pathExtension.lowercased() == "pdf",
-              url.deletingLastPathComponent().path == directory.path,
-              url.resolvingSymlinksInPath().path == url.path else { throw CompiledDocumentCountFailure.invalidArtifact }
-        self.workspace = workspace; self.operation = operation; self.url = url
+              parent.path == directory.standardizedFileURL.path,
+              artifact.resolvingSymlinksInPath().path == artifact.path else { throw CompiledDocumentCountFailure.invalidArtifact }
+        self.workspace = workspace; self.operation = operation; self.url = artifact
     }
 }
 

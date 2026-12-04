@@ -24,6 +24,7 @@ import Observation
     @ObservationIgnored var compiledDocumentWorkspace = UUID()
     @ObservationIgnored var compiledDocumentRequest: CompiledDocumentRequest?
     @ObservationIgnored var compiledDocumentRequestIsStale = false
+    @ObservationIgnored var compiledDocumentLocallyStaleOperation: String?
     @ObservationIgnored var compiledDocumentTask: Task<Void, Never>?
     var sessionPath = ""
     var isComposing = false
@@ -64,12 +65,17 @@ import Observation
     @ObservationIgnored private var navigationSerial = 0
     @ObservationIgnored private var consumedNavigationSerial = 0
     @ObservationIgnored private var reportedBuildState = ""
-    @ObservationIgnored private var lastPollKey = ""
+    @ObservationIgnored var lastPollKey = ""
     @ObservationIgnored private var runtime: NativeRuntime?
     @ObservationIgnored private var timer: Timer?
-    public init() {
-        timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in self?.poll() }
+    public convenience init() { self.init(automaticallyPoll: true) }
+    // Injected build-status fixtures own their observations. Public stores keep
+    // their normal timer; the underlying Runtime/Session is identical.
+    init(automaticallyPoll: Bool) {
+        if automaticallyPoll {
+            timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+                Task { @MainActor [weak self] in self?.poll() }
+            }
         }
     }
     deinit { timer?.invalidate() }
