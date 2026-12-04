@@ -17,7 +17,7 @@ fn consumed()->Error {Error::Runtime(CoreError::new("runtime_import_consumed","R
 impl RuntimeBibImportService {
     pub(crate) fn new(owner:&Arc<Mutex<Runtime>>)->Self {Self{gate:RuntimeAnalysisGate::new(owner)}}
     pub(crate) fn prepare(&self,incoming:&str,expected:ImportPreconditions<'_>,limits:ImportPlanLimits)->Result<RuntimeImportToken> {
-        if incoming.len()>MAX_CANDIDATE_BYTES {return Err(Error::Runtime(CoreError::new("runtime_import_request_quota","Incoming import text exceeds256KiB")));}
+        if incoming.len()>MAX_CANDIDATE_BYTES {return Err(Error::Runtime(CoreError::new("runtime_import_request_quota","Incoming import text exceeds 256 KiB")));}
         let frame=self.gate.capture_with_limits(&SnapshotLimits{max_files:128,max_file_bytes:MAX_FILE_BYTES,max_total_bytes:8*MAX_FILE_BYTES}).map_err(Error::Runtime)?;
         let pending=self.gate.with_revalidated_runtime(&frame,|runtime| {
             // Genuine current open memory; no filesystem capture or Save is
