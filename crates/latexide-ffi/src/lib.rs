@@ -133,3 +133,6 @@ mod session_test_support;
 #[cfg(all(test,target_os="macos"))]
 #[path="session_stopjoin_observation_tests.rs"]
 mod session_stopjoin_observation_tests;
+
+#[cfg(all(test, target_os = "macos"))]
+mod runtime_import_compose_tests;

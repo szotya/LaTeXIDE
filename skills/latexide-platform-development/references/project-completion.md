@@ -83,11 +83,14 @@ batch construction. Preflight the projected text with the retained physical
 BOM/line-ending metadata and the normal shared Document encoder before issuing
 a rename token; keep the apply-time size check.
 
-Current P04 capture requires a text-only root, including unrelated assets. Keep
-binary/non-text capture failure whole; explain this requirement and the original
-producer refusal. The current error API does not expose an exact offending path.
-Do not add a weaker post-failure reader or a successful filtered/model snapshot
-for diagnostics. Distinguish ordinary tracked HEAD inventory (nonempty required)
+Historical P04 capture before AnalysisSources required a text-only root,
+including unrelated assets. Current analysis selects only `tex/ltx/sty/cls/bib`
+payloads, while traversing and identity-checking every object. Unrelated PNG/PDF
+payloads do not invalidate that selected-source observation. Malformed selected
+source bytes still refuse the whole capture; preserve the original producer
+refusal. The current error API does not expose an exact offending path. Do not
+add a weaker post-failure reader or synthesize a filtered/model success for
+diagnostics. Distinguish ordinary tracked HEAD inventory (nonempty required)
 from a staged deletion-only ACMR delta (no surviving content to scan), retaining
 real-root and Git-error guards for both.
 
@@ -171,3 +174,22 @@ canonical test target and normal libraries. Preserve the original guard FAIL
 and any pre-compiler harness failure; count every Cargo attempt. Re-run only
 the affected binding locally, keep the other pins byte-identical, and require
 a new complete exact-HEAD hosted gate before merge.
+
+
+## Maintained bibliography workflow test admission
+
+Keep default Cargo entry and explicit private-proof entry distinct. A normal Mac test owns its canonical0700 fixture and32hex nonce, binds the actual image/module bytes/current PID and parent, and retains a bounded joined watchdog. If any explicit proof field or compiled proof field is supplied, require the complete valid bundle; invalid encoding is an error, never absence. Do not silently substitute an empty nonce, source, fallback directory or skip. The two test families use separate owned contexts and retain the original business/history/source-save/refusal assertions.
+
+Integrate only the owned P12 delta onto current main, retaining Session/lifetime/StopJoin registrations and latest documentation. Normal library and cfg(test) image roles are separate. If source bytes match but frozen private modes differ, emit a fresh normal Core; rebuild existing normal dependents as needed to bind that current Core instead of substituting an old archive. Test-only entry changes do not justify replaying a successful unchanged normal-product cohort; record exact compiled-subset equivalence and the new changed-entry cohort separately. CI source pins require external caller/commit authority and preserve every other guard. See `docs/implementation-progress.md` for the2026-12-03 command/results and remaining platform/hosted/review gates.
+
+
+Treat maintained default P12 fixture roots as retained verification output, not disposable per-test scratch: the independent qualifier reads `ENTRY.json` and the complete generated project/recovery tree after test-process exit. Retain them through proof admission and cold readback. The enclosing caller/run owns the temporary-root lifecycle; local runs can use a fresh owned per-run temporary directory and archive it before authorized cleanup. The test entry must not delete an explicit-proof directory or another run's files, and this preservation policy does not grant filesystem/edit/Save authority.
+
+
+For AnalysisSources compatibility, distinguish excluded asset payloads from malformed selected source bytes. A retained bibliography regression should first prove a PNG can coexist with the full selected-source preview, then require whole-capture refusal for the same invalid bytes in a selected `.tex` file. Keep both preview/completion error codes, unchanged memory/history/physical bytes and the original discovery/count guards. A source/test-only fixture correction needs current hosted evidence; old unit-image results are component evidence, not a fresh result for the changed whole image.
+
+
+When reading an accepted bibliography literal, use the existing balanced literal end and the SAME ValueLexer trivia scanner. Permit only trailing field whitespace/comments, keep percent bytes inside literal delimiters as content, and refuse concatenation or any other suffix even after a comment. Bind raw/value/content anchors to the closed literal while retaining the whole captured file digest and revalidation. Test brace, quote and decimal forms with Unicode/CRLF anchors and expression refusals. A normal cfg(test)=false Core archive and an FFI unit image remain different roles; changed Core bytes require a fresh normal archive and current public-caller evidence, not relabelled old PASS. New cfg(test)-only regression execution must be named separately from normal-library execution.
+
+
+Keep physical CRLF parser input separate from canonical logical SnapshotFile input. Use LF-normalized text and its own exact digest/UTF16 coordinates for snapshot-anchor tests; test raw CRLF through the lossless lexer separately and assert that a CRLF SnapshotFile still returns InvalidPayload. A cfg(test)-only fixture correction does not change the normal reader code, but its source-file identity changes: retain older local archive/case records under their original hashes and require fresh hosted whole-source qualification instead of repinning those artifacts or replaying a successful local cohort.

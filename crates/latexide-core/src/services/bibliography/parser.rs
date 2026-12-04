@@ -24,7 +24,22 @@ pub struct LosslessBibliography<'a> {
     source: &'a str,
     fragments: Vec<Fragment<'a>>,
     report: BibliographyReport,
+    // Private sidecar from the same parse, never an extension of the frozen DTO.
+    pub(super) entry_spans: Vec<EntrySpans>,
+    pub(super) digest: String,
 }
+
+#[derive(Debug, Clone)]
+pub(super) struct SourceSpan {
+    pub bytes: Range<usize>,
+    pub range: Utf16Range,
+    pub line: u32,
+    pub character: u32,
+}
+#[derive(Debug, Clone)]
+pub(super) struct FieldSpans { pub name: SourceSpan, pub value: SourceSpan }
+#[derive(Debug, Clone)]
+pub(super) struct EntrySpans { pub key: SourceSpan, pub fields: Vec<FieldSpans> }
 impl<'a> LosslessBibliography<'a> {
     pub fn source(&self) -> &'a str { self.source }
     /// Reassemble the partition, rather than returning the stored source.
@@ -65,6 +80,7 @@ struct Parser<'a> {
     digest: String,
     report: BibliographyReport,
     fragments: Vec<Fragment<'a>>,
+    entry_spans: Vec<EntrySpans>,
     seen: BTreeSet<String>,
     repeated: BTreeSet<String>,
 }
@@ -93,6 +109,10 @@ fn trim_bounds(source: &str, mut start: usize, mut end: usize) -> (usize, usize)
 /// Balanced braces and quoted strings share a scanner; percent comments apply
 /// only outside brace/quote values. Delimiters in escaped scalar pairs are raw.
 fn scan(source: &str, start: usize, end: usize, outer_close: Option<u8>) -> (usize, bool) {
+    scan_value(source, start, end, outer_close, false)
+}
+
+fn scan_value(source: &str, start: usize, end: usize, outer_close: Option<u8>, single_literal: bool) -> (usize, bool) {
     let mut p = start;
     let mut braces = 0usize;
     let mut quoted = false;
@@ -108,11 +128,21 @@ fn scan(source: &str, start: usize, end: usize, outer_close: Option<u8>) -> (usi
             match byte {
                 b'{' => quoted_braces += 1,
                 b'}' if quoted_braces > 0 => quoted_braces -= 1,
-                b'"' if quoted_braces == 0 => quoted = false,
+                b'"' if quoted_braces == 0 => {
+                    quoted = false;
+                    if single_literal { return (p + 1, true); }
+                }
                 _ => {}
             }
         } else if braces > 0 {
-            match byte { b'{' => braces += 1, b'}' => braces -= 1, _ => {} }
+            match byte {
+                b'{' => braces += 1,
+                b'}' => {
+                    braces -= 1;
+                    if single_literal && braces == 0 { return (p + 1, true); }
+                }
+                _ => {}
+            }
         } else {
             if outer_close == Some(byte) || (outer_close.is_none() && byte == b',') { return (p, true); }
             match byte {
@@ -146,6 +176,10 @@ fn scan_comment(source: &str, open: usize) -> (usize, bool) {
 }
 
 impl<'a> Parser<'a> {
+    fn span(&self, start: usize, end: usize) -> SourceSpan {
+        let (line, character) = self.coordinates.line_column(start);
+        SourceSpan { bytes: start..end, range: self.coordinates.range(start, end), line, character }
+    }
     fn fragment(&mut self, kind: FragmentKind, start: usize, end: usize) {
         if start < end { self.fragments.push(Fragment { kind, bytes: start..end, raw: &self.source[start..end] }); }
     }
@@ -156,8 +190,9 @@ impl<'a> Parser<'a> {
             severity, code: code.into(), message,
         });
     }
-    fn fields(&mut self, mut p: usize, end: usize) -> Vec<BibField> {
+    fn fields(&mut self, mut p: usize, end: usize) -> (Vec<BibField>, Vec<FieldSpans>) {
         let mut fields = Vec::new();
+        let mut spans = Vec::new();
         while p < end {
             p = trivia_end(self.source, p, end);
             if p == end { break; }
@@ -171,10 +206,12 @@ impl<'a> Parser<'a> {
                 continue;
             }
             let name = self.source[name_start..p].to_owned();
+            let name_span = self.span(name_start, p);
             p = trivia_end(self.source, p, end);
             if p == end || self.source.as_bytes()[p] != b'=' {
                 self.diagnostic("expected_equals", "field is missing '='".into(), p, p, DiagnosticSeverity::Error);
                 fields.push(BibField { name, raw_value: String::new() });
+                spans.push(FieldSpans { name: name_span, value: self.span(p, p) });
                 while p < end && self.source.as_bytes()[p] != b',' { p = next(self.source, p); }
                 continue;
             }
@@ -187,9 +224,10 @@ impl<'a> Parser<'a> {
                 self.diagnostic("missing_field_value", "field is missing its value".into(), start, start, DiagnosticSeverity::Error);
             }
             fields.push(BibField { name, raw_value });
+            spans.push(FieldSpans { name: name_span, value: self.span(start, raw_end) });
             p = if comma { stop + 1 } else { stop };
         }
-        fields
+        (fields, spans)
     }
     fn entry(&mut self, start: usize, kind: &str, body: usize, body_end: usize, end: usize, closed: bool) {
         let key_start = trivia_end(self.source, body, body_end);
@@ -198,7 +236,7 @@ impl<'a> Parser<'a> {
         let (first, last) = trim_bounds(self.source, key_start, key_end);
         let key = self.source[first..last].to_owned();
         if key.is_empty() { self.diagnostic("missing_key", "entry is missing its key".into(), first, last, DiagnosticSeverity::Error); }
-        let fields = if key_end < body_end { self.fields(key_end + 1, body_end) } else { Vec::new() };
+        let (fields, spans) = if key_end < body_end { self.fields(key_end + 1, body_end) } else { (Vec::new(), Vec::new()) };
         // Identity is exact and case-sensitive, like the existing citation index.
         // Do not choose a winner or change completion's existing last-declaration rule.
         if !key.is_empty() && !self.seen.insert(key.clone()) {
@@ -206,6 +244,7 @@ impl<'a> Parser<'a> {
             self.diagnostic("duplicate_key", format!("duplicate bibliography key: {key}"), first, last, DiagnosticSeverity::Warning);
         }
         self.report.entries.push(BibEntry { key, entry_type: kind.to_owned(), fields, range: self.coordinates.range(start, end) });
+        self.entry_spans.push(EntrySpans { key: self.span(first, last), fields: spans });
         if !closed { self.diagnostic("unterminated_entry", "entry is missing its closing delimiter".into(), end, end, DiagnosticSeverity::Error); }
     }
     fn parse(mut self) -> LosslessBibliography<'a> {
@@ -257,7 +296,8 @@ impl<'a> Parser<'a> {
         }
         self.fragment(FragmentKind::Trivia, partition, self.source.len());
         self.report.diagnostics.sort_by_key(|diagnostic| diagnostic.anchor.range.start);
-        LosslessBibliography { source: self.source, fragments: self.fragments, report: self.report }
+        LosslessBibliography { source: self.source, fragments: self.fragments, report: self.report,
+            entry_spans: self.entry_spans, digest: self.digest }
     }
 }
 
@@ -281,6 +321,30 @@ pub fn parse_bibliography(source: &str) -> LosslessBibliography<'_> {
         coordinates: Coordinates::new(source),
         digest: super::fingerprint::sha256_hex(source.as_bytes()),
         report: BibliographyReport { entries: Vec::new(), diagnostics: Vec::new(), duplicate_keys: Vec::new() },
-        fragments: Vec::new(), seen: BTreeSet::new(), repeated: BTreeSet::new(),
+        fragments: Vec::new(), entry_spans: Vec::new(),
+        seen: BTreeSet::new(), repeated: BTreeSet::new(),
     }.parse()
+}
+
+/// Private opt-in adapter over the SAME field/trivia/balanced-value scanner.
+/// Its scratch diagnostics never enter the legacy report or frozen DTO.
+pub(super) struct ValueLexer<'a>(Parser<'a>);
+impl<'a> ValueLexer<'a> {
+    pub fn new(source: &'a str, digest: &str) -> Self {
+        Self(Parser { source, coordinates: Coordinates::new(source), digest: digest.into(),
+            report: BibliographyReport { entries: Vec::new(), diagnostics: Vec::new(), duplicate_keys: Vec::new() },
+            fragments: Vec::new(), entry_spans: Vec::new(),
+            seen: BTreeSet::new(), repeated: BTreeSet::new() })
+    }
+    pub fn skip(&self, start: usize, end: usize) -> usize { trivia_end(self.0.source, start, end) }
+    pub fn literal_end(&self, start: usize, end: usize) -> Option<usize> {
+        if !matches!(self.0.source.as_bytes().get(start), Some(b'{' | b'"')) { return None; }
+        let (stop, closed) = scan_value(self.0.source, start, end, None, true);
+        closed.then_some(stop)
+    }
+    pub fn anchor(&self, bytes: Range<usize>) -> SourceAnchor {
+        let span = self.0.span(bytes.start, bytes.end);
+        SourceAnchor { document_id: "bibliography.bib".into(), revision: None, content_sha256: self.0.digest.clone(),
+            line: span.line, character: span.character, range: span.range }
+    }
 }

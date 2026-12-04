@@ -19,6 +19,7 @@ pub mod recovery;
 #[path = "services/recovery/runtime_binding.rs"]
 mod runtime_recovery;
 mod workspace;
+pub mod workspace_bibliography_import;
 pub use runtime_recovery::{RecoveryObserver, RecoveryPhase, RecoveryStatus};
 pub mod completion;
 pub mod definition;
