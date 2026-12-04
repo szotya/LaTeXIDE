@@ -236,7 +236,9 @@ mod trailing_trivia_tests {
     use super::*;
 
     fn observed(value: &str) -> (String, WorkspaceSnapshot, SourceSpan) {
-        let source = format!("% 😀\r\n@book{{c,title={value}\r\n}}");
+        // SnapshotFile contains canonical logical LF, never physical CRLF.
+        let value = value.replace("\r\n", "\n");
+        let source = format!("% 😀\n@book{{c,title={value}\n}}");
         let parsed = parse_bibliography(&source);
         assert!(parsed.report().diagnostics.is_empty());
         let span = parsed.entry_spans[0].fields[0].value.clone();
@@ -264,8 +266,21 @@ mod trailing_trivia_tests {
             let slice = |anchor: &SourceAnchor| String::from_utf16(&source.encode_utf16()
                 .skip(anchor.range.start as usize).take(anchor.range.length as usize).collect::<Vec<_>>()).unwrap();
             assert_eq!(slice(&result.whole), raw); assert_eq!(slice(&result.content), cooked);
-            assert_eq!(result.whole.range.start, "% 😀\r\n@book{c,title=".encode_utf16().count() as u32);
+            assert_eq!(result.whole.range.start, "% 😀\n@book{c,title=".encode_utf16().count() as u32);
         }
+        // The lossless parser accepts physical CRLF. That does not make CRLF
+        // a valid logical SnapshotFile: keep the v1 source guard rejecting it.
+        let physical = "% 😀\r\n@book{c,title={p} % note\r\n}\r\n";
+        let parsed = parse_bibliography(physical);
+        assert!(parsed.report().diagnostics.is_empty());
+        let span = &parsed.entry_spans[0].fields[0].value;
+        let lexer = ValueLexer::new(physical, &parsed.digest);
+        let end = lexer.literal_end(span.bytes.start, span.bytes.end).unwrap();
+        assert_eq!(&physical[span.bytes.start..end], "{p}");
+        assert_eq!(lexer.skip(end, span.bytes.end), span.bytes.end);
+        let invalid = SnapshotFile { path: "refs.bib".into(), revision: Some(7),
+            content_sha256: parsed.digest.clone(), utf8: physical.as_bytes().to_vec(), dirty: false };
+        assert!(matches!(invalid.text(), Err(crate::contracts::ContractError::InvalidPayload)));
         for input in ["{p} # {q}", "\"p\" suffix", "{p} % note\n # {q}", "2026suffix", "macro", "{p} \\%tail"] {
             let (source, snapshot, span) = observed(input);
             let file = &snapshot.files[0];let lexer = ValueLexer::new(&source, &file.content_sha256);
