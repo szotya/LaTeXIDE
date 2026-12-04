@@ -1,6 +1,6 @@
 //! Explicit same-field literal inheritance over one genuine Workspace capture.
 //! No schema mapping, string expansion, mutable index, extra FS access or edit
-//! authority. Raw is the exact value span; cooked removes ONE pair of literal
+//! authority. Raw is the exact literal span, excluding trailing field trivia; cooked removes ONE pair of literal
 //! delimiters (or retains decimal digits). Nested braces remain literal content.
 //! Backslash/TeX, expression concatenation and references are refused here.
 use super::{parse_bibliography, parser::{SourceSpan, ValueLexer},
@@ -98,17 +98,23 @@ fn bind(mut anchor: SourceAnchor, file: &SnapshotFile, snapshot: &WorkspaceSnaps
 fn literal(source: &str, span: &SourceSpan, lexer: &ValueLexer<'_>, file: &SnapshotFile,
     snapshot: &WorkspaceSnapshot, kind: Kind, preserve_escapes: bool) -> Result<Literal>
 {
-    let bytes = span.bytes.clone();
+    let mut bytes = span.bytes.clone();
+    let refusal_anchor = bind(lexer.anchor(bytes.clone()), file, snapshot)?;
+    let delimited = matches!(source.as_bytes().get(bytes.start), Some(b'{' | b'"'));
+    let end = if delimited {
+        lexer.literal_end(bytes.start, bytes.end)
+    } else {
+        let digits = source[bytes.clone()].bytes().take_while(|b| b.is_ascii_digit()).count();
+        (digits > 0).then_some(bytes.start + digits)
+    }.ok_or_else(|| refused(kind, Some(refusal_anchor.clone())))?;
+    // Reuse the parser's exact trivia scanner; no concatenation or suffix token
+    // may follow the closed literal, even after an intervening line comment.
+    if lexer.skip(end, bytes.end) != bytes.end { return Err(refused(kind, Some(refusal_anchor))); }
+    bytes.end = end;
+    let content = if delimited { bytes.start + 1..end - 1 } else { bytes.clone() };
     let anchor = bind(lexer.anchor(bytes.clone()), file, snapshot)?;
-    let raw = &source[bytes.clone()];
-    let content = if matches!(raw.as_bytes().first(), Some(b'{' | b'"')) {
-        if lexer.literal_end(bytes.start, bytes.end) != Some(bytes.end) { return Err(refused(kind, Some(anchor))); }
-        bytes.start + 1..bytes.end - 1
-    } else if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) {
-        bytes.clone()
-    } else { return Err(refused(kind, Some(anchor))); };
     if !preserve_escapes && source[content.clone()].contains('\\') { return Err(refused(kind, Some(anchor))); }
-    Ok(Literal { raw: raw.into(), cooked: source[content.clone()].into(), whole: anchor,
+    Ok(Literal { raw: source[bytes].into(), cooked: source[content.clone()].into(), whole: anchor,
         content: bind(lexer.anchor(content), file, snapshot)? })
 }
 fn node(capture: &WorkspaceBibliography, target: &BibliographyTarget, field: &str, preserve_escapes: bool) -> Result<Node> {
@@ -221,5 +227,50 @@ impl WorkspaceBibliography {
             limitations: &["same_field_only", "literal_only", "no_biblatex_schema", "no_xdata", "no_TeX_or_string_expansion", "no_edit_authority"] };
         if output_bytes(&data) > budget { return Err(refused(Kind::OutputQuota, Some(data.value_anchor.clone()))); }
         Ok(data)
+    }
+}
+
+
+#[cfg(test)]
+mod trailing_trivia_tests {
+    use super::*;
+
+    fn observed(value: &str) -> (String, WorkspaceSnapshot, SourceSpan) {
+        let source = format!("% 😀\r\n@book{{c,title={value}\r\n}}");
+        let parsed = parse_bibliography(&source);
+        assert!(parsed.report().diagnostics.is_empty());
+        let span = parsed.entry_spans[0].fields[0].value.clone();
+        let file = SnapshotFile { path: "refs.bib".into(), revision: Some(7),
+            content_sha256: parsed.digest.clone(), utf8: source.as_bytes().to_vec(), dirty: false };
+        let snapshot = WorkspaceSnapshot { id: "crossref-literal-trivia".into(), epoch: 1, files: vec![file] };
+        (source, snapshot, span)
+    }
+
+    #[test]
+    fn literal_trailing_trivia_keeps_exact_anchors_and_refuses_expressions() {
+        for (input, raw, cooked) in [
+            ("{p}", "{p}", "p"),
+            ("{p} % 😀 tail\r\n", "{p}", "p"),
+            ("\"p\" \t% tail\n", "\"p\"", "p"),
+            ("2026 % year\n", "2026", "2026"),
+            ("{P % literal} % trailing\n", "{P % literal}", "P % literal"),
+        ] {
+            let (source, snapshot, span) = observed(input);
+            let file = &snapshot.files[0];
+            let lexer = ValueLexer::new(&source, &file.content_sha256);
+            let result = literal(&source, &span, &lexer, file, &snapshot, Kind::UnsupportedValue, false).unwrap();
+            assert_eq!(result.raw, raw); assert_eq!(result.cooked, cooked);
+            for anchor in [&result.whole, &result.content] { anchor.validate_in(&snapshot).unwrap(); }
+            let slice = |anchor: &SourceAnchor| String::from_utf16(&source.encode_utf16()
+                .skip(anchor.range.start as usize).take(anchor.range.length as usize).collect::<Vec<_>>()).unwrap();
+            assert_eq!(slice(&result.whole), raw); assert_eq!(slice(&result.content), cooked);
+            assert_eq!(result.whole.range.start, "% 😀\r\n@book{c,title=".encode_utf16().count() as u32);
+        }
+        for input in ["{p} # {q}", "\"p\" suffix", "{p} % note\n # {q}", "2026suffix", "macro", "{p} \\%tail"] {
+            let (source, snapshot, span) = observed(input);
+            let file = &snapshot.files[0];let lexer = ValueLexer::new(&source, &file.content_sha256);
+            assert!(matches!(literal(&source, &span, &lexer, file, &snapshot, Kind::UnsupportedValue, false),
+                Err(CrossrefValueError::Refused(CrossrefRefusal { kind: Kind::UnsupportedValue, .. }))));
+        }
     }
 }
