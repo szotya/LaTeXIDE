@@ -69,7 +69,7 @@ fn unopened_inputs_readonly_open_and_generated_output_stay_current() {
     fs::write(f.root.join("output/new.pdf"),b"generated").unwrap();
     fs::create_dir_all(f.root.join("project/.latexide")).unwrap();
     fs::write(f.root.join("project/.latexide/session.json"),b"private").unwrap();
-    assert!(!inputs.stale(&f.runtime.workspace,"fixture"));
+    wait_fresh_observation_after_write(&inputs,&f.runtime.workspace,"fixture");
 }
 #[test]
 fn unopened_mcp_edit_save_and_shared_undo_cannot_refresh_old_input_binding() {
@@ -177,7 +177,8 @@ fn build_retention_follows_admission_fifo_even_when_clock_ids_sort_backwards() {
     let mut f=Fixture::new();let ids=["9","8","7","6","5","4","3","2","1","0"];
     for id in ids {
         let(inputs,admission)=BuildInputs::prepare(&f.runtime.workspace,&f.settings(),"main.tex");
-        f.runtime.remember_build(id.into(),inputs,Vec::new()).unwrap();
+        let reservation=f.runtime.reserve_build_retirement().unwrap();
+        drop(f.runtime.remember_build(id.into(),inputs,Vec::new(),reservation).unwrap());
         admission.wait(&AtomicBool::new(false),Duration::from_secs(2)).unwrap();
     }
     assert_eq!(f.runtime.build_order.iter().map(String::as_str).collect::<Vec<_>>(),ids[2..]);
@@ -262,7 +263,7 @@ fn configured_output_cache_alias_roles_admit_but_retarget_or_other_links_refuse(
     let inputs=BuildInputs::capture(&f.runtime.workspace,&settings,"main.tex").unwrap();
     assert!(!inputs.stale(&f.runtime.workspace,"fixture"));
     fs::write(out.join("nested/generated.pdf"),b"generated").unwrap();
-    assert!(!inputs.stale(&f.runtime.workspace,"fixture"));
+    wait_fresh_observation_after_write(&inputs,&f.runtime.workspace,"fixture");
     let source_alias=f.root.join("project/source-alias");symlink(f.root.join("project/chapter.tex"),&source_alias).unwrap();
     assert!(BuildInputs::capture(&f.runtime.workspace,&settings,"main.tex").is_err());
     fs::remove_file(&source_alias).unwrap();
@@ -276,39 +277,90 @@ fn configured_output_cache_alias_roles_admit_but_retarget_or_other_links_refuse(
     wait_stale(&same,&f.runtime.workspace);
 }
 
+fn wait_fresh_observation_after_write(inputs:&BuildInputs,workspace:&Workspace,operation:&str) {
+    let state=inputs.state.as_ref().unwrap();let before=state.started.load(Ordering::Acquire);
+    inputs.worker.as_ref().unwrap().thread().unpark();let deadline=Instant::now()+Duration::from_secs(2);
+    while state.completed.load(Ordering::Acquire)<=before {
+        assert!(!state.stale.load(Ordering::Acquire),"generated/private write invalidated admitted sources");
+        assert!(Instant::now()<deadline,"no observation started after the generated write");
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(!inputs.stale(workspace,operation),"generated/private write changed input freshness");
+}
+
 #[test]
 fn shared_dispatch_releases_authoritative_lock_before_retired_observer_join() {
     for origin in ["user","agent"] {
-        let f=Fixture::new();
-        let shared=Arc::new(std::sync::Mutex::new(Runtime::new(Workspace::open(f.root.join("project")).unwrap())));
+        let f=Fixture::new();let shared=Arc::new(std::sync::Mutex::new(Runtime::new(Workspace::open(f.root.join("project")).unwrap())));
         let observed=Arc::new(AtomicBool::new(false));let weak=Arc::downgrade(&shared);
-        let mut first_state=None;
+        let(entered_tx,entered_rx)=std::sync::mpsc::channel();let(release_tx,release_rx)=std::sync::mpsc::channel();
+        let mut entered_tx=Some(entered_tx);let mut release_rx=Some(release_rx);let mut first_state=None;
         {
             let mut runtime=shared.lock().unwrap();
             for index in 0..9 {
+                let reservation=runtime.reserve_build_retirement().unwrap();
                 let(mut inputs,admission)=BuildInputs::prepare(&runtime.workspace,&f.settings(),"main.tex");
                 if index==0 {
-                    let weak=weak.clone();let observed=Arc::clone(&observed);
+                    let weak=weak.clone();let observed=Arc::clone(&observed);let entered=entered_tx.take().unwrap();let release=release_rx.take().unwrap();
                     inputs.retirement_probe=Some(Box::new(move|| {
-                        let shared=weak.upgrade().unwrap();
-                        assert!(shared.try_lock().is_ok(),"retired observer was dropped while Runtime was locked");
-                        observed.store(true,Ordering::Release);
+                        assert!(weak.upgrade().unwrap().try_lock().is_ok(),"retired observer held Runtime lock");
+                        observed.store(true,Ordering::Release);entered.send(()).unwrap();
+                        release.recv_timeout(Duration::from_secs(3)).unwrap();
                     }));
                 }
-                let retired=runtime.remember_build(index.to_string(),inputs,Vec::new()).unwrap();
-                runtime.retired_build_inputs.extend(retired);
+                let retired=runtime.remember_build(index.to_string(),inputs,Vec::new(),reservation).unwrap();runtime.retired_build_inputs.extend(retired);
                 admission.wait(&AtomicBool::new(false),Duration::from_secs(2)).unwrap();
                 if index==0 {first_state=Some(Arc::clone(runtime.build_inputs["0"].state.as_ref().unwrap()));}
             }
             assert_eq!(runtime.build_order.len(),8);assert_eq!(runtime.retired_build_inputs.len(),1);
-            assert_eq!(runtime.build_inputs.len(),8);assert_eq!(runtime.build_revisions.len(),8);
-            assert!(!observed.load(Ordering::Acquire));
+            assert_eq!(runtime.build_inputs.len(),8);assert_eq!(runtime.build_revisions.len(),8);assert!(!observed.load(Ordering::Acquire));
         }
-        // This is the common production dispatch function used by the normal
-        // C ABI and authenticated Session, with their original lock acquisition.
-        let reply=Runtime::dispatch_locked(shared.lock().unwrap(),Request::WorkspaceInfo,origin);
-        assert!(reply.ok);assert!(observed.load(Ordering::Acquire));
-        assert!(first_state.unwrap().finished.load(Ordering::Acquire));
-        assert!(shared.lock().unwrap().retired_build_inputs.is_empty());
+        let(call_tx,call_rx)=std::sync::mpsc::channel();let caller=Arc::clone(&shared);
+        let worker=thread::spawn(move||{let reply=Runtime::dispatch_locked(caller.lock().unwrap(),Request::WorkspaceInfo,origin);call_tx.send(reply.ok).unwrap();});
+        let entered=entered_rx.recv_timeout(Duration::from_secs(1)).is_ok();
+        let returned=call_rx.recv_timeout(Duration::from_secs(1)).ok();
+        // Release even a failed counterexample before asserting, so its known
+        // own threads are joined rather than left behind by the test harness.
+        release_tx.send(()).unwrap();worker.join().unwrap();
+        assert!(entered && returned==Some(true),"request waited for background cleanup");assert!(observed.load(Ordering::Acquire));
+        let deadline=Instant::now()+Duration::from_secs(2);
+        while shared.lock().unwrap().retirement_queue.pending()!=0 {assert!(Instant::now()<deadline);thread::sleep(Duration::from_millis(1));}
+        assert!(first_state.unwrap().finished.load(Ordering::Acquire));assert!(shared.lock().unwrap().retired_build_inputs.is_empty());
     }
+}
+
+#[test]
+fn retirement_capacity_is_reserved_and_refuses_unbounded_cleanup() {
+    let queue=RetirementQueue::new();let mut permits=Vec::new();
+    for _ in 0..RETIREMENT_LIMIT {permits.push(queue.reserve().unwrap());}
+    assert_eq!(queue.pending(),RETIREMENT_LIMIT);assert_eq!(queue.reserve().err().unwrap().code,"build_cleanup_busy");
+    drop(permits.pop());let replacement=queue.reserve().unwrap();assert_eq!(queue.pending(),RETIREMENT_LIMIT);
+    drop(replacement);drop(permits);assert_eq!(queue.pending(),0);
+}
+
+#[cfg(unix)]
+#[test]
+fn excluded_main_route_refuses_before_resolving_an_ordinary_source() {
+    use std::os::unix::fs::symlink;
+    let f=Fixture::new();fs::create_dir(f.root.join("project/.latexide")).unwrap();
+    symlink("../main.tex",f.root.join("project/.latexide/main.tex")).unwrap();
+    assert!(BuildInputs::capture(&f.runtime.workspace,&f.settings(),".latexide/main.tex").is_err());
+    assert!(BuildInputs::capture(&f.runtime.workspace,&f.settings(),".latexide/../main.tex").is_err());
+    let admitted=f.capture();assert!(!admitted.stale(&f.runtime.workspace,"fixture"));
+}
+
+#[cfg(unix)]
+#[test]
+fn unsuccessful_compiler_outcomes_stop_the_observer_but_success_keeps_it() {
+    use std::os::unix::fs::PermissionsExt;
+    for code in [7,0] {
+        let mut f=Fixture::new();fs::write(f.root.join("compiler"),format!("#!/bin/sh\nexit {code}\n")).unwrap();
+        fs::set_permissions(f.root.join("compiler"),fs::Permissions::from_mode(0o700)).unwrap();f.runtime.compiler=Some(f.settings());
+        let id=f.call(Request::RequestBuild{main_file:"main.tex".into()})["id"].as_str().unwrap().to_owned();
+        let state=Arc::clone(f.runtime.build_inputs[&id].state.as_ref().unwrap());let deadline=Instant::now()+Duration::from_secs(2);
+        loop {let result=f.call(Request::GetOperation{id:id.clone()});if result["state"]=="failed" {break;}assert!(Instant::now()<deadline);thread::sleep(Duration::from_millis(1));}
+        wait_flag(&state.finished);assert!(state.stop.load(Ordering::Acquire));assert!(f.runtime.build_inputs[&id].stale(&f.runtime.workspace,&id));
+    }
+    let mut f=Fixture::new();let id=f.build();let state=f.runtime.build_inputs[&id].state.as_ref().unwrap();
+    assert!(!state.stop.load(Ordering::Acquire));assert!(!state.finished.load(Ordering::Acquire));
 }

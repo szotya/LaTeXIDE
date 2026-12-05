@@ -48,7 +48,8 @@ pub struct Runtime {
     build_revisions: BTreeMap<String, Vec<(String, u64)>>,
     build_inputs: BTreeMap<String, build_inputs::BuildInputs>,
     build_order: VecDeque<String>,
-    retired_build_inputs: Vec<build_inputs::BuildInputs>,
+    retired_build_inputs: Vec<build_inputs::RetiredInputs>,
+    retirement_queue: build_inputs::RetirementQueue,
     #[cfg(test)] test_pause_build_observer:bool,
     composition: Option<String>,
 }
@@ -78,34 +79,40 @@ impl Runtime {
             build_inputs: BTreeMap::new(),
             build_order: VecDeque::new(),
             retired_build_inputs: Vec::new(),
+            retirement_queue: build_inputs::RetirementQueue::new(),
             #[cfg(test)] test_pause_build_observer:false,
             composition: None,
         }
     }
 
-    // Both shared entrypoints move their existing guard here. Reap only after
-    // releasing it, so observer retirement cannot hold the authoritative lock.
+    // Both shared entrypoints release their original guard before handing off
+    // bounded retirement. The owned cleanup thread performs every observer join.
     pub(crate) fn dispatch_locked(mut runtime:std::sync::MutexGuard<'_,Self>,request:Request,origin:&str)->Reply {
         let reply=runtime.dispatch(request,origin);
         let retired=std::mem::take(&mut runtime.retired_build_inputs);
+        let cleanup=runtime.retirement_queue.sender();
         drop(runtime);
-        drop(retired); // BuildInputs::Drop still stops, unparks and joins.
+        for input in retired {cleanup.enqueue(input);}
         reply
     }
 
-    fn remember_build(&mut self,id:String,mut inputs:build_inputs::BuildInputs,sources:Vec<(String,u64)>)->Result<Vec<build_inputs::BuildInputs>,CoreError> {
-        inputs.bind(&id)?;
-        let mut retired=Vec::new();
-        self.build_revisions.insert(id.clone(),sources);
-        if let Some(replaced)=self.build_inputs.insert(id.clone(),inputs) {retired.push(replaced);}
-        self.build_order.push_back(id);
-        while self.build_order.len()>8 {
-            if let Some(old)=self.build_order.pop_front() {
-                self.build_revisions.remove(&old);
-                if let Some(inputs)=self.build_inputs.remove(&old) {retired.push(inputs);}
-            }
+    fn reserve_build_retirement(&self)->Result<Option<build_inputs::RetirementPermit>,CoreError> {
+        if self.build_order.len()>=8 {self.retirement_queue.reserve().map(Some)} else {Ok(None)}
+    }
+    fn remember_build(&mut self,id:String,mut inputs:build_inputs::BuildInputs,sources:Vec<(String,u64)>,reservation:Option<build_inputs::RetirementPermit>)->Result<Option<build_inputs::RetiredInputs>,CoreError> {
+        if self.build_inputs.contains_key(&id) || (self.build_order.len()>=8 && reservation.is_none()) {
+            return Err(CoreError::new("build_cleanup_unavailable","Build input retirement was not reserved"));
         }
-        Ok(retired)
+        inputs.bind(&id)?;
+        self.build_revisions.insert(id.clone(),sources);
+        self.build_inputs.insert(id.clone(),inputs);self.build_order.push_back(id);
+        if self.build_order.len()>8 {
+            let old=self.build_order.pop_front().expect("FIFO admission");
+            self.build_revisions.remove(&old);
+            let input=self.build_inputs.remove(&old).expect("owned FIFO input");
+            return Ok(Some(build_inputs::RetiredInputs::new(input,reservation.expect("reserved retirement"))));
+        }
+        Ok(None)
     }
 
     fn operation(&self, id: &str) -> Result<Value, CoreError> {
@@ -411,10 +418,12 @@ impl Runtime {
                 // Bind a conservative superset of every project-local compiler
                 // input, including unopened chapters and binary assets. A later
                 // MCP Save must not requalify an older completed PDF.
+                let retirement=self.reserve_build_retirement()?;
                 let (inputs,admission)=build_inputs::BuildInputs::prepare(&self.workspace,compiler,&main_file);
+                let terminal_stop=inputs.terminal_stop_flag();
                 #[cfg(test)] let mut inputs=inputs;
                 #[cfg(test)] {inputs.pause_on_bind=self.test_pause_build_observer;}
-                let id = self.supervisor.start_with_preflight(BuildRequest {
+                let id = self.supervisor.start_with_preflight_and_terminal(BuildRequest {
                     root: self.workspace.root().to_owned(),
                     main_file,
                     compiler_path: compiler.path.clone(),
@@ -422,9 +431,11 @@ impl Runtime {
                     output_directory: compiler.output.clone(),
                     timeout: compiler.timeout,
                     backend: compiler.backend,
-                },move |cancel,timeout|admission.wait(cancel,timeout))?;
+                },move |cancel,timeout|admission.wait(cancel,timeout),move |usable_pdf| {
+                    if !usable_pdf {terminal_stop.store(true,std::sync::atomic::Ordering::Release);}
+                })?;
                 let sources=sources.into_iter().map(|document|(document.id,document.revision)).collect();
-                match self.remember_build(id.clone(),inputs,sources) {
+                match self.remember_build(id.clone(),inputs,sources,retirement) {
                     Ok(retired)=>self.retired_build_inputs.extend(retired),
                     Err(error)=>{let _=self.supervisor.cancel(&id);return Err(error);}
                 }

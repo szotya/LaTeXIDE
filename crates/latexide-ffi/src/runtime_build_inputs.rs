@@ -263,6 +263,75 @@ impl Admission {
         }
     }
 }
+const RETIREMENT_LIMIT:usize=8;
+struct CleanupState {
+    queue:std::sync::Mutex<std::collections::VecDeque<RetiredInputs>>,
+    wake:std::sync::Condvar,closing:AtomicBool,available:AtomicBool,
+    pending:std::sync::atomic::AtomicUsize,
+}
+pub(super) struct RetirementPermit { state:Arc<CleanupState> }
+impl Drop for RetirementPermit {fn drop(&mut self){self.state.pending.fetch_sub(1,Ordering::AcqRel);}}
+pub(super) struct RetiredInputs { _input:BuildInputs,_permit:RetirementPermit }
+impl RetiredInputs {
+    pub(super) fn new(input:BuildInputs,permit:RetirementPermit)->Self {
+        input.signal_stop();Self{_input:input,_permit:permit}
+    }
+}
+pub(super) struct RetirementSender { state:Arc<CleanupState> }
+impl RetirementSender {
+    pub(super) fn enqueue(&self,input:RetiredInputs) {
+        // This private queue lock only protects push/pop. The cleanup worker
+        // always releases it before any observer join or filesystem wait.
+        let mut queue=self.state.queue.lock().unwrap_or_else(|e|e.into_inner());
+        queue.push_back(input);drop(queue);self.state.wake.notify_one();
+    }
+}
+pub(super) struct RetirementQueue {state:Arc<CleanupState>,worker:Option<JoinHandle<()>>}
+impl RetirementQueue {
+    pub(super) fn new()->Self {
+        let state=Arc::new(CleanupState{queue:std::sync::Mutex::new(std::collections::VecDeque::with_capacity(RETIREMENT_LIMIT)),
+            wake:std::sync::Condvar::new(),closing:AtomicBool::new(false),available:AtomicBool::new(true),
+            pending:std::sync::atomic::AtomicUsize::new(0)});
+        let owned=Arc::clone(&state);
+        let worker=thread::Builder::new().name("latexide-input-cleanup".into()).spawn(move|| {
+            struct Available(Arc<CleanupState>);
+            impl Drop for Available {fn drop(&mut self){self.0.available.store(false,Ordering::Release);}}
+            let _available=Available(Arc::clone(&owned));
+            loop {
+                let input={
+                    let mut queue=owned.queue.lock().unwrap_or_else(|e|e.into_inner());
+                    while queue.is_empty() && !owned.closing.load(Ordering::Acquire) {
+                        queue=owned.wake.wait(queue).unwrap_or_else(|e|e.into_inner());
+                    }
+                    match queue.pop_front(){Some(input)=>input,None=>break}
+                };
+                drop(input); // Owned Stop/Join, with neither request nor Runtime lock.
+            }
+        }).ok();
+        if worker.is_none(){state.available.store(false,Ordering::Release);}
+        Self{state,worker}
+    }
+    pub(super) fn reserve(&self)->Result<RetirementPermit> {
+        if !self.state.available.load(Ordering::Acquire) || self.state.closing.load(Ordering::Acquire) {
+            return Err(CoreError::new("build_cleanup_unavailable","Build input cleanup is unavailable"));
+        }
+        self.state.pending.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|(n<RETIREMENT_LIMIT).then_some(n+1))
+            .map_err(|_|CoreError::new("build_cleanup_busy","Build input cleanup capacity is full"))?;
+        Ok(RetirementPermit{state:Arc::clone(&self.state)})
+    }
+    pub(super) fn sender(&self)->RetirementSender {RetirementSender{state:Arc::clone(&self.state)}}
+    #[cfg(test)] fn pending(&self)->usize {self.state.pending.load(Ordering::Acquire)}
+}
+impl Drop for RetirementQueue {
+    fn drop(&mut self) {
+        self.state.closing.store(true,Ordering::Release);self.state.wake.notify_all();
+        if let Some(worker)=self.worker.take(){let _=worker.join();}
+        // A panicked cleanup worker cannot lose ownership of a bounded batch.
+        let pending={let mut queue=self.state.queue.lock().unwrap_or_else(|e|e.into_inner());std::mem::take(&mut *queue)};
+        drop(pending);
+    }
+}
+
 pub(super) struct BuildInputs {
     root:PathBuf,owner:String,output:PathBuf,cache:PathBuf,main:String,
     revisions:BTreeMap<String,u64>,state:Option<Arc<ObserverState>>,worker:Option<JoinHandle<()>>,
@@ -293,7 +362,11 @@ fn capture_domain(root:&Path,output:&Path,cache:&Path,main:&str,stop:&AtomicBool
         excluded.paths.push(canonical.clone());
         excluded.routes.push(ExcludedRoute{declared:directory.to_owned(),canonical,identity,links});
     }
-    let main_path=root.join(main).canonicalize()?;
+    let relative=Path::new(main);
+    if relative.is_absolute() || relative.components().any(|part|matches!(part,std::path::Component::ParentDir|std::path::Component::Prefix(_)|std::path::Component::RootDir)) {return Err(refusal());}
+    let main_route=root.join(relative);
+    if excluded.contains(&main_route) {return Err(refusal());}
+    let main_path=main_route.canonicalize()?;
     if !main_path.starts_with(root) || excluded.contains(&main_path) {return Err(refusal());}
     let admitted=observe(root,&excluded,stop,captures)?;
     if !admitted.files.contains_key(&main_path) {return Err(refusal());}
@@ -312,6 +385,12 @@ impl BuildInputs {
     pub(super) fn capture(workspace:&Workspace,compiler:&CompilerSettings,main:&str)->Result<Self> {
         let (mut value,admission)=Self::prepare(workspace,compiler,main);value.bind("fixture")?;
         admission.wait(&AtomicBool::new(false),Duration::from_secs(2))?;Ok(value)
+    }
+    pub(super) fn terminal_stop_flag(&self)->Arc<AtomicBool> {Arc::clone(&self.stop)}
+    fn signal_stop(&self) {
+        self.stop.store(true,Ordering::Release);
+        if let Some(state)=&self.state {state.stale.store(true,Ordering::Release);}
+        if let Some(worker)=&self.worker {worker.thread().unpark();}
     }
     pub(super) fn bind(&mut self,operation:&str)->Result<()> {
         if operation.is_empty() || self.state.is_some() {return Err(refusal());}
@@ -353,7 +432,7 @@ impl BuildInputs {
         let Some(state)=&self.state else {return true;};
         // No filesystem, hash, join or worker lock on GetOperation. Pending
         // admission is unavailable, distinct from a permanently stale binding.
-        let invalid=state.stale.load(Ordering::Acquire) || state.binding.operation!=operation
+        let invalid=self.stop.load(Ordering::Acquire) || state.stale.load(Ordering::Acquire) || state.binding.operation!=operation
             || state.binding.owner!=workspace.capture_owner_identity() || workspace.root()!=self.root
             || workspace.document_infos().iter().any(|d| d.dirty
                 || self.revisions.get(&d.id).map_or(d.revision!=1,|r|*r!=d.revision));

@@ -69,6 +69,16 @@ impl BuildSupervisor {
     /// It shares the original deadline/cancellation; no new wire authority.
     pub fn start_with_preflight<F>(&mut self, request: BuildRequest, preflight:F) -> Result<String>
     where F:FnOnce(&AtomicBool,Duration)->Result<()>+Send+'static {
+        self.start_with_preflight_and_terminal(request,preflight,|_|{})
+    }
+
+    /// The host receives one terminal usable-PDF signal without joining its
+    /// observer. This callback must only signal, without blocking or joining.
+    /// Admission, setup and execution share this absolute deadline.
+    pub fn start_with_preflight_and_terminal<F,T>(&mut self,request:BuildRequest,preflight:F,terminal:T)->Result<String>
+    where F:FnOnce(&AtomicBool,Duration)->Result<()>+Send+'static,T:FnOnce(bool)+Send+'static {
+        let deadline=Instant::now().checked_add(request.timeout)
+            .ok_or_else(||CoreError::new("invalid_timeout","Build deadline is not representable"))?;
         if self.latest().is_some_and(|record| !record.state.is_terminal()) {
             return Err(CoreError::new("build_busy", "Ehhez a projekthez már fut fordítás."));
         }
@@ -96,43 +106,58 @@ impl BuildSupervisor {
         self.cancel = Some((id.clone(), Arc::clone(&cancel)));
         let shared = Arc::clone(&self.shared);
         let build_id = id.clone();
-        self.worker = Some(thread::Builder::new().name("latexide-compiler".into()).spawn(move || {
-            let admission_started=Instant::now();
-            let result=preflight(&cancel,request.timeout).and_then(|()| {
-                if cancel.load(Ordering::Acquire) {
-                    return Err(CoreError::new("build_cancelled","Build admission cancelled"));
-                }
-                let mut request=request;
-                request.timeout=request.timeout.saturating_sub(admission_started.elapsed());
-                if request.timeout.is_zero() {
-                    return Err(CoreError::new("build_input_timeout","Build admission exceeded the existing deadline"));
-                }
-                if let Ok(mut state)=shared.lock() {
-                    if let Some(record)=state.records.iter_mut().find(|record|record.id==build_id) {record.state=BuildState::Running;}
-                }
-                execute(&request,&root,&source,&output,&cancel)
-            });
-            let mut state = match shared.lock() { Ok(state) => state, Err(_) => return };
-            if let Some(record) = state.records.iter_mut().find(|record| record.id == build_id) {
-                match result {
-                    Ok(outcome) => {
-                        record.state = outcome.state;
-                        record.exit_code = outcome.exit_code;
-                        record.log = outcome.log;
-                        record.log_truncated = outcome.log_truncated;
-                        record.diagnostics = parse_diagnostics(&record.log);
-                        if outcome.state == BuildState::Succeeded { record.pdf_path = Some(pdf_output(&output, &source)); }
+        let terminal=Arc::new(Mutex::new(Some(terminal)));
+        let worker_terminal=Arc::clone(&terminal);
+        let worker=thread::Builder::new().name("latexide-compiler".into()).spawn(move || {
+            let result=if Instant::now()>=deadline {
+                Err(CoreError::new("build_input_timeout","Build deadline expired before admission"))
+            } else {
+                preflight(&cancel,deadline.saturating_duration_since(Instant::now())).and_then(|()| {
+                    if cancel.load(Ordering::Acquire) {
+                        return Err(CoreError::new("build_cancelled","Build admission cancelled"));
                     }
-                    Err(error) => {
-                        record.state=if cancel.load(Ordering::Acquire) || error.code=="build_cancelled" {BuildState::Cancelled}
+                    if Instant::now()>=deadline {
+                        return Err(CoreError::new("build_input_timeout","Build admission exceeded the existing deadline"));
+                    }
+                    if let Ok(mut state)=shared.lock() {
+                        if let Some(record)=state.records.iter_mut().find(|record|record.id==build_id) {record.state=BuildState::Running;}
+                    }
+                    execute(&request,&root,&source,&output,&cancel,deadline)
+                })
+            };
+            let mut state=match shared.lock() {
+                Ok(state)=>state,Err(_)=>{notify_terminal(&worker_terminal,false);return;}
+            };
+            let mut usable_pdf=false;
+            if let Some(record)=state.records.iter_mut().find(|record|record.id==build_id) {
+                match result {
+                    Ok(outcome)=>{
+                        record.state=outcome.state;record.exit_code=outcome.exit_code;
+                        record.log=outcome.log;record.log_truncated=outcome.log_truncated;
+                        record.diagnostics=parse_diagnostics(&record.log);
+                        if outcome.state==BuildState::Succeeded {record.pdf_path=Some(pdf_output(&output,&source));}
+                    }
+                    Err(error)=>{
+                        record.state=if cancel.load(Ordering::Acquire)||error.code=="build_cancelled" {BuildState::Cancelled}
                             else if error.code=="build_input_timeout" {BuildState::TimedOut} else {BuildState::Failed};
                         record.log=error.to_string();
                     }
                 }
-                let success = record.pdf_path.clone();
-                if success.is_some() { state.last_success = success; }
+                let success=record.pdf_path.clone();usable_pdf=record.state==BuildState::Succeeded && success.is_some();
+                if success.is_some(){state.last_success=success;}
             }
-        }).map_err(CoreError::from)?);
+            drop(state);
+            notify_terminal(&worker_terminal,usable_pdf);
+        });
+        match worker {
+            Ok(worker)=>self.worker=Some(worker),
+            Err(error)=>{
+                if let Ok(mut state)=self.shared.lock() {
+                    if let Some(record)=state.records.iter_mut().find(|record|record.id==id) {record.state=BuildState::Failed;record.log=error.to_string();}
+                }
+                notify_terminal(&terminal,false);return Err(CoreError::from(error));
+            }
+        }
         Ok(id)
     }
 
@@ -143,6 +168,11 @@ impl BuildSupervisor {
         }
         Err(CoreError::new("build_not_running", "Nincs ilyen futó fordítás."))
     }
+}
+
+fn notify_terminal<T:FnOnce(bool)>(terminal:&Mutex<Option<T>>,usable_pdf:bool) {
+    let callback=terminal.lock().unwrap_or_else(|e|e.into_inner()).take();
+    if let Some(callback)=callback {callback(usable_pdf);}
 }
 
 impl Drop for BuildSupervisor {
@@ -172,7 +202,10 @@ fn drain(input: impl Read + Send + 'static, log: Arc<Mutex<OutputLog>>) -> JoinH
 }
 
 struct Outcome { state: BuildState, exit_code: Option<i32>, log: String, log_truncated: bool }
-fn execute(request: &BuildRequest, root: &std::path::Path, source: &std::path::Path, output: &std::path::Path, cancel: &AtomicBool) -> Result<Outcome> {
+fn execute(request: &BuildRequest, root: &std::path::Path, source: &std::path::Path, output: &std::path::Path, cancel: &AtomicBool,deadline:Instant) -> Result<Outcome> {
+    execute_prepared(request,root,source,output,cancel,deadline,||{})
+}
+fn execute_prepared<P:FnOnce()>(request:&BuildRequest,root:&Path,source:&Path,output:&Path,cancel:&AtomicBool,deadline:Instant,before_spawn:P)->Result<Outcome> {
     if cancel.load(Ordering::Acquire) { return Ok(Outcome { state: BuildState::Cancelled, exit_code: None, log: String::new(), log_truncated: false }); }
     let output_file = File::create(output.join("compiler-output.log"))?;
     let mut command = Command::new(&request.compiler_path);
@@ -185,17 +218,19 @@ fn execute(request: &BuildRequest, root: &std::path::Path, source: &std::path::P
             .arg(format!("-outdir={}", output.display())).arg(source); }
     }
     process::prepare(&mut command);
+    before_spawn(); // Private setup-boundary seam; production is a no-op.
+    if cancel.load(Ordering::Acquire) {return Ok(Outcome{state:BuildState::Cancelled,exit_code:None,log:String::new(),log_truncated:false});}
+    if Instant::now()>=deadline {return Ok(Outcome{state:BuildState::TimedOut,exit_code:None,log:String::new(),log_truncated:false});}
     let mut tree = process::Tree::attach(command.spawn()?)?;
     let log = Arc::new(Mutex::new(OutputLog { preview: VecDeque::new(), file: output_file, written: 0, truncated: false }));
     let stdout = drain(tree.child.stdout.take().expect("piped stdout"), Arc::clone(&log));
     let stderr = drain(tree.child.stderr.take().expect("piped stderr"), Arc::clone(&log));
-    let started = Instant::now();
     let (exit_code, mut state) = loop {
         if cancel.load(Ordering::Acquire) {
             tree.terminate();
             break (tree.child.wait()?.code(), BuildState::Cancelled);
         }
-        if started.elapsed() >= request.timeout {
+        if Instant::now() >= deadline {
             tree.terminate();
             break (tree.child.wait()?.code(), BuildState::TimedOut);
         }
@@ -250,4 +285,35 @@ fn parse_diagnostics(log: &str) -> Vec<Diagnostic> {
         };
         Some(Diagnostic { severity: severity.into(), file, line: number, message: message.into() })
     }).take(200).collect()
+}
+
+#[cfg(all(test,unix))]
+mod deadline_review_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    struct Fixture{root:PathBuf,request:BuildRequest,output:PathBuf}
+    impl Fixture {
+        fn new()->Self {
+            let root=std::env::temp_dir().join(format!("build-deadline-{}-{}",std::process::id(),NEXT.fetch_add(1,Ordering::Relaxed)));
+            fs::create_dir(&root).unwrap();fs::create_dir(root.join("cache")).unwrap();let output=root.join("output");fs::create_dir(&output).unwrap();
+            fs::write(root.join("main.tex"),"bounded test").unwrap();
+            let compiler=root.join("compiler");fs::write(&compiler,"#!/bin/sh\nprintf started > compiler-started\nout=''\nwhile [ \"$#\" -gt 0 ]; do if [ \"$1\" = '--outdir' ]; then shift; out=\"$1\"; fi; shift; done\n/bin/sleep 1.5\nprintf '%%PDF-1.5\\n' > \"$out/main.pdf\"\n").unwrap();
+            fs::set_permissions(&compiler,fs::Permissions::from_mode(0o700)).unwrap();
+            let request=BuildRequest{root:root.clone(),main_file:"main.tex".into(),compiler_path:compiler,cache_directory:root.join("cache"),output_directory:output.clone(),timeout:Duration::from_secs(3),backend:Backend::Tectonic};
+            Self{root,request,output}
+        }
+    }
+    impl Drop for Fixture{fn drop(&mut self){let _=fs::remove_dir_all(&self.root);}}
+    #[test]
+    fn setup_delay_cannot_launch_after_absolute_deadline() {
+        let f=Fixture::new();let deadline=Instant::now()+Duration::from_millis(10);
+        let result=execute_prepared(&f.request,&f.root,&f.root.join("main.tex"),&f.output,&AtomicBool::new(false),deadline,||thread::sleep(Duration::from_millis(30))).unwrap();
+        assert_eq!(result.state,BuildState::TimedOut);assert_eq!(result.exit_code,None);assert!(!f.root.join("compiler-started").exists());
+    }
+    #[test]
+    fn child_wait_keeps_the_same_absolute_setup_deadline() {
+        let f=Fixture::new();let deadline=Instant::now()+Duration::from_secs(1);
+        let result=execute_prepared(&f.request,&f.root,&f.root.join("main.tex"),&f.output,&AtomicBool::new(false),deadline,||thread::sleep(Duration::from_millis(200))).unwrap();
+        assert_eq!(result.state,BuildState::TimedOut);assert!(f.root.join("compiler-started").exists());assert!(!f.output.join("main.pdf").exists());
+    }
 }
