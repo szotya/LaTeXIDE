@@ -101,6 +101,17 @@ extension WorkspaceStore {
         }
     }
 
+    /// History changes invalidate presentation immediately. Do not create the
+    /// edit latch here: only the next authoritative Runtime observation may
+    /// decide whether its operation still matches the resulting revision.
+    func compiledDocumentHistoryChanged() {
+        pdfIsOld = pdf != nil
+        compiledDocumentRequestIsStale = true
+        if compiledDocumentCountState == .ready || compiledDocumentCountState == .loading {
+            compiledDocumentCountState = .stale
+        }
+    }
+
     func markCompiledDocumentStale() {
         compiledDocumentLocallyStaleOperation = operation
         pdfIsOld = pdf != nil

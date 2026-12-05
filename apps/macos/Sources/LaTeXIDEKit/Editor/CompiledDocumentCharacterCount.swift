@@ -25,7 +25,7 @@ struct CompiledDocumentCharacterCount: Equatable, Sendable {
         guard document.pageCount <= Self.maximumPages else { throw CompiledDocumentCountFailure.limit }
         var count = 0, bytes = 0
         for index in 0..<document.pageCount {
-            guard let text = document.page(at: index)?.string else { throw CompiledDocumentCountFailure.noText }
+            guard let text = document.page(at: index)?.string, !text.isEmpty else { throw CompiledDocumentCountFailure.noText }
             bytes += text.utf8.count
             guard bytes <= Self.maximumTextBytes else { throw CompiledDocumentCountFailure.limit }
             count += Self.countExtractedText(text)

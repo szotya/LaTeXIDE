@@ -144,6 +144,19 @@ enum CompiledDocumentCountControls {
             store.beginCompiledDocumentBuild()
             try await arrive(store, root, "third", fixturePDF)
             try require(store.compiledDocumentCountPresentation.count == 9 && !store.pdfIsOld, "New build did not clear the old operation's invalidation")
+            // The new fixture build clears the old edit latch. Shared history
+            // must hide the number synchronously, without adding a permanent
+            // local latch that could overrule a later authoritative result.
+            store.redo()
+            try require(store.failure == nil && !store.dirty, "Shared Redo to saved text failed")
+            try require(store.compiledDocumentCountPresentation.state == .stale && store.compiledDocumentCountPresentation.count == nil, "Redo kept the old number current until a timer poll")
+            try require(store.compiledDocumentLocallyStaleOperation == nil, "History installed a permanent local edit latch")
+            // Explicit injected status is the authority only for this arrival
+            // fixture; it is not a real Runtime content/revision assertion.
+            store.receiveCompiledDocumentBuildStatus(status(store, root, "third"))
+            try require(store.compiledDocumentCountPresentation.count == 9 && !store.pdfIsOld, "Authoritative matching history result could not recover")
+            store.undo()
+            try require(store.failure == nil && store.dirty && store.compiledDocumentCountPresentation.state == .stale && store.compiledDocumentCountPresentation.count == nil, "Undo kept the old number current until a timer poll")
             observeStore("late_completion_reset_edit", store, root)
         }
     }
@@ -218,9 +231,63 @@ enum CompiledDocumentCountControls {
             try await arrive(store, root, "image", textless)
             try require(store.compiledDocumentArtifact?.data == textless && store.pdf != nil, "Textless valid PDF did not reach preview")
             try require(store.compiledDocumentCountPresentation.count == nil && store.compiledDocumentCountPresentation.state == .unavailable(.noText), "Textless PDF fabricated zero")
+            let mixed = pdf(["VISIBLE", ""])
+            try require(PDFDocument(data: mixed)?.pageCount == 2 && !(PDFDocument(data: mixed)?.page(at: 0)?.string?.isEmpty ?? true), "Mixed PDF fixture lost its text-bearing page")
+            try await arrive(store, root, "mixed", mixed)
+            try require(store.compiledDocumentArtifact?.data == mixed && store.pdf != nil, "Mixed PDF snapshot did not reach preview")
+            try require(store.compiledDocumentCountPresentation.count == nil && store.compiledDocumentCountPresentation.state == .unavailable(.noText), "Mixed PDF silently omitted a textless page")
             try await arrive(store, root, "broken", Data("not a PDF".utf8))
             try require(store.compiledDocumentCountPresentation.count == nil && store.compiledDocumentCountPresentation.state == .unavailable(.invalidPDF) && store.pdfIsOld, "Invalid PDF accepted/count fell back")
             observeStore("unextractable_invalid_pdf", store, root)
+        }
+    }
+
+    /// Genuine Store + the same normal Runtime/Session, with an owned controlled
+    /// compiler copying retained fixture bytes. This is not fresh TeX or GUI proof.
+    @MainActor static func testUnopenedInputChangeReachesTerminalPoll() async throws {
+        try await withStore { store, root in
+            guard let runtime = store.runtime else { throw Failure(description: "Missing genuine Store Runtime") }
+            let privateRoot = root.appendingPathComponent(".latexide")
+            try FileManager.default.createDirectory(at: privateRoot, withIntermediateDirectories: true)
+            try fixturePDF.write(to: privateRoot.appendingPathComponent("count-fixture.pdf"))
+            let compiler = privateRoot.appendingPathComponent("controlled-count-compiler")
+            let script = """
+            #!/bin/sh
+            out=''
+            while [ "$#" -gt 0 ]; do
+              if [ "$1" = '--outdir' ]; then shift; out="$1"; fi
+              shift
+            done
+            /bin/cp .latexide/count-fixture.pdf "$out/main.pdf"
+            """
+            try script.write(to: compiler, atomically: false, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: compiler.path)
+            _ = try runtime.call("configure_compiler", ["compiler_path": compiler.path,
+                "cache_directory": privateRoot.appendingPathComponent("cache").path,
+                "output_directory": privateRoot.appendingPathComponent("builds").path,
+                "backend": "tectonic", "engine": "xelatex", "timeout_seconds": 30])
+            store.build()
+            let deadline = Date().addingTimeInterval(5)
+            while store.compiledDocumentCountPresentation.state != .ready {
+                store.poll(); await store.compiledDocumentTask?.value
+                try require(store.failure == nil && Date() < deadline, "Genuine controlled build did not reach ready")
+                try await Task.sleep(nanoseconds: 5_000_000)
+            }
+            try require(store.compiledDocumentCountPresentation.count == 9, "Controlled retained-PDF count wrong")
+            store.poll()
+            let key = store.lastPollKey, docs = store.retainedDocuments, identity = try measuredArtifact(store).identity
+            try require(!docs.contains(where: { $0.id == "chapter.tex" }), "Chapter was already open")
+            try "Changed unopened chapter\n".write(to: root.appendingPathComponent("chapter.tex"), atomically: false, encoding: .utf8)
+            let staleDeadline = Date().addingTimeInterval(3)
+            while store.compiledDocumentCountPresentation.state != .stale {
+                store.poll()
+                try require(store.failure == nil && Date() < staleDeadline, "Unchanged poll key hid Runtime input staleness")
+                try await Task.sleep(nanoseconds: 5_000_000)
+            }
+            try require(store.lastPollKey == key && store.retainedDocuments == docs, "Fixture changed the open-document poll key")
+            try require(store.pdfIsOld && store.compiledDocumentCountPresentation.count == nil, "Unopened input change exposed a current count")
+            try require(store.compiledDocumentArtifact?.identity == identity && store.compiledDocumentArtifact?.data == fixturePDF, "Staleness replaced the retained preview/count snapshot")
+            observeStore("genuine_runtime_unopened_input_terminal_poll", store, root, ["poll_key_unchanged": true, "retained_bytes_unchanged": true, "controlled_compiler": true])
         }
     }
 
@@ -305,5 +372,6 @@ final class CompiledDocumentCharacterCountTests: XCTestCase {
     func testInvalidGenerationPath() throws { try CompiledDocumentCountControls.testInvalidGenerationPath() }
     @MainActor func testSourceModesAndPreferences() throws { try CompiledDocumentCountControls.testSourceModesAndPreferences() }
     @MainActor func testUnreadableTextAndInvalidPDF() async throws { try await CompiledDocumentCountControls.testUnreadableTextAndInvalidPDF() }
+    @MainActor func testUnopenedInputChangeReachesTerminalPoll() async throws { try await CompiledDocumentCountControls.testUnopenedInputChangeReachesTerminalPoll() }
 }
 #endif

@@ -66,7 +66,7 @@ import Observation
     @ObservationIgnored private var consumedNavigationSerial = 0
     @ObservationIgnored private var reportedBuildState = ""
     @ObservationIgnored var lastPollKey = ""
-    @ObservationIgnored private var runtime: NativeRuntime?
+    @ObservationIgnored private(set) var runtime: NativeRuntime?
     @ObservationIgnored private var timer: Timer?
     public convenience init() { self.init(automaticallyPoll: true) }
     // Injected build-status fixtures own their observations. Public stores keep
@@ -290,7 +290,12 @@ import Observation
     public func redo() { history("redo") }
     private func history(_ op: String) {
         guard !isComposing else { return }
-        perform { guard let runtime else { return }; let changed = try runtime.call(op); try load(changed["id"] as! String); try refreshInfo() }
+        perform {
+            guard let runtime else { return }
+            let changed = try runtime.call(op)
+            compiledDocumentHistoryChanged()
+            try load(changed["id"] as! String); try refreshInfo()
+        }
     }
     public func build() {
         guard !isComposing else { return }
@@ -307,13 +312,15 @@ import Observation
         let config: [String: Any] = ["mcpServers": ["latexide": ["command": executable.path, "args": ["--session", sessionPath]]]]
         perform { let data = try JSONSerialization.data(withJSONObject: config, options: [.prettyPrinted, .sortedKeys]); NSPasteboard.general.clearContents(); NSPasteboard.general.setString(String(decoding: data, as: UTF8.self), forType: .string); message = "MCP-konfiguráció a vágólapon · csak ehhez a nyitott munkamenethez" }
     }
-    private func poll() {
+    func poll() {
         guard let runtime else { return }
         do {
             try refreshInfo()
             if let operation {
                 let key = operation + "|" + reportedBuildState + "|" + retainedDocuments.map { "\($0.id):\($0.revision):\($0.dirty)" }.joined(separator: "|")
-                if key == lastPollKey && !building { return }
+                // Cached Runtime freshness can change for an unopened input
+                // without changing this editor/build key. Always observe the
+                // retained operation; identical artifact bytes are reused below.
                 lastPollKey = key
                 let status = try runtime.call("get_operation", ["id": operation])
                 let nextState = status["state"] as? String ?? "", nextLog = status["log"] as? String ?? ""

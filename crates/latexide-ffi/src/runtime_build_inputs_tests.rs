@@ -242,3 +242,30 @@ fn input_admission_uses_existing_build_deadline_and_cannot_launch_after_timeout(
     wait_flag(&state.finished);assert!(!state.ready.load(Ordering::Acquire));
     assert!(!f.root.join("project/compiler-started").exists());
 }
+
+
+#[cfg(unix)]
+#[test]
+fn configured_output_cache_alias_roles_admit_but_retarget_or_other_links_refuse() {
+    use std::os::unix::fs::symlink;
+    let f=Fixture::new();let out=f.root.join("actual-output");let cache=f.root.join("actual-cache");
+    fs::create_dir(&out).unwrap();fs::create_dir(&cache).unwrap();
+    let output_alias=f.root.join("project/output-alias");let cache_alias=f.root.join("project/cache-alias");
+    symlink(&out,&output_alias).unwrap();symlink(&cache,&cache_alias).unwrap();
+    let mut settings=f.settings();settings.output=output_alias.join("nested");settings.cache=cache_alias.clone();
+    let inputs=BuildInputs::capture(&f.runtime.workspace,&settings,"main.tex").unwrap();
+    assert!(!inputs.stale(&f.runtime.workspace,"fixture"));
+    fs::write(out.join("nested/generated.pdf"),b"generated").unwrap();
+    assert!(!inputs.stale(&f.runtime.workspace,"fixture"));
+    let source_alias=f.root.join("project/source-alias");symlink(f.root.join("project/chapter.tex"),&source_alias).unwrap();
+    assert!(BuildInputs::capture(&f.runtime.workspace,&settings,"main.tex").is_err());
+    fs::remove_file(&source_alias).unwrap();
+    let after=BuildInputs::capture(&f.runtime.workspace,&settings,"main.tex").unwrap();
+    fs::remove_file(&cache_alias).unwrap();symlink(&out,&cache_alias).unwrap();
+    wait_stale(&after,&f.runtime.workspace);
+    // A fresh admitted fixture prevents the earlier cache retarget from
+    // masking the independent same-target output-alias replacement guard.
+    let same=BuildInputs::capture(&f.runtime.workspace,&settings,"main.tex").unwrap();
+    fs::remove_file(&output_alias).unwrap();symlink(&out,&output_alias).unwrap();
+    wait_stale(&same,&f.runtime.workspace);
+}
