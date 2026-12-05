@@ -408,6 +408,7 @@ pub(super) struct BuildInputs {
     revisions:BTreeMap<String,u64>,state:Option<Arc<ObserverState>>,worker:Option<JoinHandle<()>>,
     sender:Option<SyncSender<Result<PathBuf>>>,stop:Arc<AtomicBool>,
     #[cfg(test)] pub(super) pause_on_bind:bool,
+    #[cfg(test)] pause_before_ready:bool,
     #[cfg(test)] retirement_probe:Option<Box<dyn FnOnce()+Send>>,
 }
 fn declared_route_entries(directory:&Path)->Result<Vec<PathBuf>> {
@@ -417,6 +418,26 @@ fn declared_route_entries(directory:&Path)->Result<Vec<PathBuf>> {
     // The volume/destination anchor remains bound by directory_identity.
     let mut entries:Vec<_>=absolute.ancestors().filter(|path|path.file_name().is_some()).map(Path::to_owned).collect();
     entries.reverse();Ok(entries)
+}
+fn configured_route_links(directory:&Path,stop:&AtomicBool)->Result<Vec<(PathBuf,Stamp,PathBuf)>> {
+    let mut pending=std::path::absolute(directory)?;let mut links=Vec::new();let mut queried=0usize;
+    loop {
+        check_observation_active(stop)?;let mut next=None;
+        for declared in declared_route_entries(&pending)? {
+            check_observation_active(stop)?;
+            queried=queried.checked_add(1).filter(|n|*n<=MAX_DEPTH*MAX_DEPTH).ok_or_else(refusal)?;
+            let metadata=path_metadata(&declared)?;
+            if is_link(&metadata) {
+                if links.len()>=MAX_DEPTH {return Err(refusal());}
+                let target=fs::read_link(&declared)?;let stamp=Stamp::of(&metadata)?;
+                let mut resolved=if target.is_absolute() {target.clone()}
+                    else {declared.parent().ok_or_else(refusal)?.join(&target)};
+                resolved.push(pending.strip_prefix(&declared).map_err(|_|refusal())?);
+                links.push((declared,stamp,target));next=Some(resolved);break;
+            }
+        }
+        match next {Some(path)=>pending=path,None=>return Ok(links)}
+    }
 }
 fn entry_identity(metadata:&Metadata,path:&Path)->Result<String> {
     #[cfg(unix)] {use std::os::unix::fs::MetadataExt;let _=path;Ok(format!("{}:{}:{}:{}",metadata.dev(),metadata.ino(),metadata.uid(),metadata.mode()))}
@@ -524,12 +545,10 @@ fn capture_domain(root:&Path,output:&Path,cache:&Path,main:&str,stop:&AtomicBool
         if root.starts_with(&canonical) {return Err(refusal());}
         check_observation_active(stop)?;
         let identity=directory_identity(&path_metadata(&canonical)?,&canonical)?;
-        let mut links=Vec::new();
-        for declared in declared_route_entries(directory)? {
-            check_observation_active(stop)?;
-            let metadata=path_metadata(&declared)?;
-            if is_link(&metadata) {check_observation_active(stop)?;links.push((declared.clone(),Stamp::of(&metadata)?,fs::read_link(&declared)?));}
-        }
+        let links=configured_route_links(directory,stop)?;
+        // Only this bounded, caller-configured link closure adds excluded-role
+        // work. Source contents never change the fixed source-entry quota.
+        excluded.role_budget=excluded.role_budget.checked_add(links.len()).ok_or_else(refusal)?;
         // A declared route may enter a subdirectory through an outside alias.
         // Bind each actual local entry by parent, on-disk name and node identity.
         for declared in links.iter().map(|(path,_,_)|path).chain(std::iter::once(&canonical)) {
@@ -560,7 +579,7 @@ impl BuildInputs {
         let (sender,receiver)=mpsc::sync_channel(1);let stop=Arc::new(AtomicBool::new(false));
         (Self{root:workspace.root().to_owned(),owner:workspace.capture_owner_identity(),output:compiler.output.clone(),
             cache:compiler.cache.clone(),main:main.into(),revisions:workspace.document_infos().into_iter().map(|d|(d.id,d.revision)).collect(),
-            state:None,worker:None,sender:Some(sender),stop:Arc::clone(&stop),#[cfg(test)] pause_on_bind:false,#[cfg(test)] retirement_probe:None},Admission{receiver,stop})
+            state:None,worker:None,sender:Some(sender),stop:Arc::clone(&stop),#[cfg(test)] pause_on_bind:false,#[cfg(test)] pause_before_ready:false,#[cfg(test)] retirement_probe:None},Admission{receiver,stop})
     }
     #[cfg(test)]
     pub(super) fn capture(workspace:&Workspace,compiler:&CompilerSettings,main:&str)->Result<Self> {
@@ -582,6 +601,7 @@ impl BuildInputs {
             #[cfg(test)] pause:AtomicBool::new(self.pause_on_bind),#[cfg(test)] paused:AtomicBool::new(false)});
         let root=self.root.clone();let output=self.output.clone();let cache=self.cache.clone();let main=self.main.clone();
         let shared=Arc::clone(&state);let binding=state.binding.clone();
+        #[cfg(test)] let pause_before_ready=self.pause_before_ready;
         let worker=thread::Builder::new().name("build-input-observer".into()).spawn(move || {
             #[cfg(test)] pause_observer(&shared);
             let captured=if shared.stop.load(Ordering::Acquire) {Err(refusal())}
@@ -594,6 +614,13 @@ impl BuildInputs {
                     shared.finished.store(true,Ordering::Release);return;
                 }
             };
+            #[cfg(test)] if pause_before_ready {shared.pause.store(true,Ordering::Release);pause_observer(&shared);}
+            // The complete raw capture must still match before admission is
+            // delivered. This narrows the window; it is not an atomic snapshot.
+            if !metadata_unchanged(&root,&excluded,&admitted,&shared.stop).unwrap_or(false) {
+                shared.stale.store(true,Ordering::Release);let _=sender.send(Err(refusal()));
+                shared.finished.store(true,Ordering::Release);return;
+            }
             shared.input_count.store(admitted.files.len() as u64,Ordering::Release);
             shared.ready.store(true,Ordering::Release);let _=sender.send(Ok(main_path));
             while !shared.stop.load(Ordering::Acquire) && !shared.stale.load(Ordering::Acquire) {

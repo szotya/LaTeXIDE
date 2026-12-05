@@ -634,7 +634,11 @@ fn source_quota_excludes_private_roles_and_rejects_an_extra_source() {
     assert!(metadata_with_limit::<3>(f.runtime.workspace.root(),&excluded,&admitted,&stop).unwrap());
     fs::write(f.root.join("project/fourth"),b"").unwrap();
     assert!(observe_with_limit::<3>(f.runtime.workspace.root(),&excluded,&stop,&captures).is_err());
-    assert!(!metadata_with_limit::<3>(f.runtime.workspace.root(),&excluded,&admitted,&stop).unwrap_or(false));
+    let four=observe_with_limit::<4>(f.runtime.workspace.root(),&excluded,&stop,&captures).unwrap();
+    assert_eq!(four.files.len(),4);
+    assert!(metadata_with_limit::<4>(f.runtime.workspace.root(),&excluded,&four,&stop).unwrap());
+    let quota=metadata_with_limit::<3>(f.runtime.workspace.root(),&excluded,&four,&stop).unwrap_err();
+    assert_eq!(quota.code,"build_inputs_unavailable");
 }
 
 #[test]
@@ -715,4 +719,46 @@ fn windows_metadata_admission_needs_attributes_not_directory_listing() {
     assert!(attributes.is_ok(),"metadata-only access unexpectedly required listing: {attributes:?}");
     assert!(admitted.is_ok(),"configured external ancestor refused: {:?}",admitted.as_ref().err());
     assert!(!admitted.unwrap().stale(&f.runtime.workspace,"fixture"));
+}
+
+
+#[test]
+fn completed_capture_changed_before_ready_refuses_admission() {
+    let f=Fixture::new();let settings=f.settings();
+    let (mut value,admission)=BuildInputs::prepare(&f.runtime.workspace,&settings,"main.tex");
+    value.pause_before_ready=true;value.bind("completed-capture").unwrap();
+    let state=Arc::clone(value.state.as_ref().unwrap());wait_flag(&state.paused);
+    assert_eq!(state.raw_captures.load(Ordering::Acquire),1);
+    fs::write(f.root.join("project/chapter.tex"),b"changed after complete raw capture").unwrap();
+    state.pause.store(false,Ordering::Release);value.worker.as_ref().unwrap().thread().unpark();
+    let result=admission.wait(&AtomicBool::new(false),&f.root.join("project/main.tex"),Instant::now()+Duration::from_secs(2));
+    wait_flag(&state.finished);let ready=state.ready.load(Ordering::Acquire);drop(value);
+    assert!(result.is_err(),"changed completed capture was admitted before the first metadata observation");
+    assert_eq!(result.unwrap_err().code,"build_inputs_unavailable");assert!(!ready);
+    let fresh=Fixture::new();let current=fresh.capture();
+    assert!(current.state.as_ref().unwrap().ready.load(Ordering::Acquire));
+    assert!(!current.stale(&fresh.runtime.workspace,"fixture"));
+}
+
+#[cfg(unix)]
+#[test]
+fn configured_route_binds_links_reached_through_another_links_target() {
+    use std::os::unix::fs::symlink;
+    let f=Fixture::new();let project=f.root.join("project");let actual=f.root.join("actual-output");
+    fs::create_dir(&actual).unwrap();let local=project.join("generated");let outside=f.root.join("outside-output");
+    symlink(&actual,&local).unwrap();symlink(&local,&outside).unwrap();
+    let mut settings=f.settings();settings.output=outside.clone();
+    let result=BuildInputs::capture(&f.runtime.workspace,&settings,"main.tex");
+    assert!(result.is_ok(),"configured link target chain was treated as unrelated source: {:?}",result.as_ref().err());
+    let inputs=result.unwrap();fs::write(actual.join("generated.pdf"),b"own generated output").unwrap();
+    wait_fresh_observation_after_write(&inputs,&f.runtime.workspace,"fixture");
+    let sibling=project.join("unrelated");symlink(&actual,&sibling).unwrap();
+    assert!(BuildInputs::capture(&f.runtime.workspace,&settings,"main.tex").is_err());
+    fs::remove_file(sibling).unwrap();drop(inputs);
+    let inputs=BuildInputs::capture(&f.runtime.workspace,&settings,"main.tex").unwrap();
+    let replacement=f.root.join("local-link-replacement");symlink(&actual,&replacement).unwrap();
+    fs::rename(replacement,&local).unwrap();wait_stale(&inputs,&f.runtime.workspace);drop(inputs);
+    let cycle_a=f.root.join("cycle-a");let cycle_b=f.root.join("cycle-b");
+    symlink(&cycle_b,&cycle_a).unwrap();symlink(&cycle_a,&cycle_b).unwrap();settings.output=cycle_a;
+    assert!(BuildInputs::capture(&f.runtime.workspace,&settings,"main.tex").is_err());
 }
