@@ -62,6 +62,20 @@ enum CompiledDocumentCountControls {
             store.receiveCompiledDocumentBuildStatus(status(store, root, "first"))
             try require(store.compiledDocumentArtifact?.data == fixturePDF && store.compiledDocumentCountPresentation.count == 9, "Retained snapshot was reopened")
             try require(PDFDocument(data: store.compiledDocumentArtifact!.data)?.string?.filter { !$0.isWhitespace } == "ABCDEFG12", "Preview bytes differ from counted bytes")
+            let replaced = store.pdf!
+            try FileManager.default.removeItem(at: replaced)
+            let other = root.appendingPathComponent("replacement.pdf"); try pdf(["XYZ"]).write(to: other)
+            try FileManager.default.createSymbolicLink(at: replaced, withDestinationURL: other)
+            store.receiveCompiledDocumentBuildStatus(status(store, root, "first"))
+            try require(store.compiledDocumentArtifact?.identity == identity && store.compiledDocumentArtifact?.data == fixturePDF && store.compiledDocumentCountPresentation.count == 9, "Pathname symlink invalidated only the retained count or admitted replacement bytes")
+            // A new association still receives full validation and cannot use
+            // that cached identity to admit a symlink or another generation.
+            try prepare(store, root, "unadmitted", fixturePDF)
+            let unadmitted = root.appendingPathComponent(".latexide/builds/unadmitted/main.pdf")
+            try FileManager.default.removeItem(at: unadmitted)
+            try FileManager.default.createSymbolicLink(at: unadmitted, withDestinationURL: other)
+            store.receiveCompiledDocumentBuildStatus(status(store, root, "unadmitted"))
+            try require(store.compiledDocumentCountPresentation.count == nil && store.compiledDocumentCountState == .unavailable(.invalidArtifact), "New symlink association bypassed admission")
             observeStore("focus_independence", store, root, ["raw_focus_counts": raw, "builds_during_switch": 0])
         }
     }

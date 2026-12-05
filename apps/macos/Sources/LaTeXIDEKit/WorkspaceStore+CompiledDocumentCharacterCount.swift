@@ -62,23 +62,26 @@ extension WorkspaceStore {
             compiledDocumentCountState = .noPDF; pdfIsOld = pdf != nil
             cancelCompiledDocumentLoad(); compiledDocumentRequest = nil; return
         }
+        let invalidated = stale || compiledDocumentLocallyStaleOperation == operation
+        if let artifact = compiledDocumentArtifact,
+           artifact.identity.request.workspace == compiledDocumentWorkspace,
+           artifact.identity.request.operation == operation, artifact.identity.request.admittedPath == path {
+            compiledDocumentCountState = artifact.countFailure.map { .unavailable($0) } ?? (invalidated ? .stale : .ready)
+            pdfIsOld = invalidated
+            return // Count and preview reuse the SAME admitted bytes, not a replaced pathname.
+        }
+        if let pending = compiledDocumentRequest, pending.workspace == compiledDocumentWorkspace,
+           pending.operation == operation, pending.admittedPath == path {
+            compiledDocumentRequestIsStale = compiledDocumentRequestIsStale || invalidated
+            if compiledDocumentRequestIsStale && compiledDocumentTask != nil { compiledDocumentCountState = .stale }
+            pdfIsOld = compiledDocumentRequestIsStale || pdf != nil
+            return
+        }
         let request: CompiledDocumentRequest
         do { request = try CompiledDocumentRequest(workspace: compiledDocumentWorkspace, root: root, operation: operation, path: path) }
         catch {
             cancelCompiledDocumentLoad(); compiledDocumentRequest = nil
             compiledDocumentCountState = .unavailable(.invalidArtifact); pdfIsOld = pdf != nil; return
-        }
-        let invalidated = stale || compiledDocumentLocallyStaleOperation == operation
-        if compiledDocumentArtifact?.identity.request == request {
-            compiledDocumentCountState = compiledDocumentArtifact?.countFailure.map { .unavailable($0) } ?? (invalidated ? .stale : .ready)
-            pdfIsOld = invalidated
-            return // Same validated digest/bytes, irrespective of active tab/revision.
-        }
-        if compiledDocumentRequest == request {
-            compiledDocumentRequestIsStale = compiledDocumentRequestIsStale || invalidated
-            if compiledDocumentRequestIsStale && compiledDocumentTask != nil { compiledDocumentCountState = .stale }
-            pdfIsOld = compiledDocumentRequestIsStale || pdf != nil
-            return // In-flight or failed measurement; never rescan on tab changes.
         }
         cancelCompiledDocumentLoad()
         compiledDocumentRequest = request; compiledDocumentRequestIsStale = invalidated; compiledDocumentCountState = .loading

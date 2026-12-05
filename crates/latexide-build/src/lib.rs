@@ -52,11 +52,11 @@ pub struct BuildStatus {
 
 #[derive(Default)]
 struct State { records: VecDeque<BuildStatus>, last_success: Option<PathBuf> }
-pub struct BuildSupervisor { shared: Arc<Mutex<State>>, worker: Option<JoinHandle<()>>, cancel: Option<(String, Arc<AtomicBool>)> }
+pub struct BuildSupervisor { shared: Arc<Mutex<State>>, worker: Option<JoinHandle<()>>, cancel: Option<(String, Arc<AtomicBool>)>, pending_registration: Option<String> }
 impl Default for BuildSupervisor { fn default() -> Self { Self::new() } }
 
 impl BuildSupervisor {
-    pub fn new() -> Self { Self { shared: Arc::new(Mutex::new(State::default())), worker: None, cancel: None } }
+    pub fn new() -> Self { Self { shared: Arc::new(Mutex::new(State::default())), worker: None, cancel: None, pending_registration: None } }
     pub fn status(&self, id: &str) -> Option<BuildStatus> { self.shared.lock().ok()?.records.iter().find(|record| record.id == id).cloned() }
     pub fn latest(&self) -> Option<BuildStatus> { self.shared.lock().ok()?.records.back().cloned() }
     pub fn last_successful_pdf(&self) -> Option<PathBuf> { self.shared.lock().ok()?.last_success.clone() }
@@ -69,16 +69,20 @@ impl BuildSupervisor {
     /// It shares the original deadline/cancellation; no new wire authority.
     pub fn start_with_preflight<F>(&mut self, request: BuildRequest, preflight:F) -> Result<String>
     where F:FnOnce(&AtomicBool,Duration)->Result<()>+Send+'static {
-        self.start_with_preflight_and_terminal(request,move|cancel,deadline|preflight(cancel,deadline.saturating_duration_since(Instant::now())),|_|{})
+        let id=self.start_with_preflight_and_terminal(request,move|cancel,_,deadline|preflight(cancel,deadline.saturating_duration_since(Instant::now())),|_|{})?;
+        self.finish_registration(&id,true)?;Ok(id)
     }
 
-    /// The host receives one terminal usable-PDF signal without joining its
+    /// The host receives one terminal successful-output signal without joining its
     /// observer. This callback must only signal, without blocking or joining.
     /// Admission, setup and execution share this absolute deadline.
     pub fn start_with_preflight_and_terminal<F,T>(&mut self,request:BuildRequest,preflight:F,terminal:T)->Result<String>
-    where F:FnOnce(&AtomicBool,Instant)->Result<()>+Send+'static,T:FnOnce(bool)+Send+'static {
+    where F:FnOnce(&AtomicBool,&std::path::Path,Instant)->Result<()>+Send+'static,T:FnOnce(bool)+Send+'static {
         let deadline=Instant::now().checked_add(request.timeout)
             .ok_or_else(||CoreError::new("invalid_timeout","Build deadline is not representable"))?;
+        if self.pending_registration.is_some() {
+            return Err(CoreError::new("build_registration_pending","The previous host registration is incomplete"));
+        }
         if self.latest().is_some_and(|record| !record.state.is_terminal()) {
             return Err(CoreError::new("build_busy", "Ehhez a projekthez már fut fordítás."));
         }
@@ -99,9 +103,11 @@ impl BuildSupervisor {
             log_path: output.join("compiler-output.log"), log: String::new(), log_truncated: false, diagnostics: Vec::new() };
         {
             let mut state = self.shared.lock().map_err(|_| CoreError::new("build_unavailable", "A fordítás állapota nem érhető el."))?;
+            // Keep the previous eight statuses until host registration commits.
+            // This one pending record is not returned to a caller before commit.
             state.records.push_back(record);
-            while state.records.len() > 8 { state.records.pop_front(); }
         }
+        self.pending_registration=Some(id.clone());
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel = Some((id.clone(), Arc::clone(&cancel)));
         let shared = Arc::clone(&self.shared);
@@ -112,7 +118,7 @@ impl BuildSupervisor {
             let result=if Instant::now()>=deadline {
                 Err(CoreError::new("build_input_timeout","Build deadline expired before admission"))
             } else {
-                preflight(&cancel,deadline).and_then(|()| {
+                preflight(&cancel,&source,deadline).and_then(|()| {
                     if cancel.load(Ordering::Acquire) {
                         return Err(CoreError::new("build_cancelled","Build admission cancelled"));
                     }
@@ -155,10 +161,25 @@ impl BuildSupervisor {
                 if let Ok(mut state)=self.shared.lock() {
                     if let Some(record)=state.records.iter_mut().find(|record|record.id==id) {record.state=BuildState::Failed;record.log=error.to_string();}
                 }
-                notify_terminal(&terminal,false);return Err(CoreError::from(error));
+                notify_terminal(&terminal,false);self.finish_registration(&id,false)?;return Err(CoreError::from(error));
             }
         }
         Ok(id)
+    }
+
+    /// Complete the exact pending host registration. Failure removes only the
+    /// unreturned new record; successful admission commits the shared FIFO.
+    pub fn finish_registration(&mut self,id:&str,commit:bool)->Result<()> {
+        if self.pending_registration.as_deref()!=Some(id) {
+            return Err(CoreError::new("build_registration_mismatch","No matching pending host registration"));
+        }
+        if !commit {
+            if let Some((active,flag))=&self.cancel {if active==id {flag.store(true,Ordering::Release);}}
+        }
+        let mut state=self.shared.lock().map_err(|_|CoreError::new("build_unavailable","Build state is unavailable"))?;
+        if commit {while state.records.len()>8 {state.records.pop_front();}}
+        else {state.records.retain(|record|record.id!=id);}
+        self.pending_registration=None;Ok(())
     }
 
     pub fn cancel(&self, id: &str) -> Result<()> {

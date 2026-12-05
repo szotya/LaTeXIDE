@@ -242,9 +242,9 @@ impl ObserverState {
         self.completed.store(generation,Ordering::Release);true
     }
 }
-pub(super) struct Admission {receiver:Receiver<Result<()>>,stop:Arc<AtomicBool>}
+pub(super) struct Admission {receiver:Receiver<Result<PathBuf>>,stop:Arc<AtomicBool>}
 impl Admission {
-    pub(super) fn wait(self,cancel:&AtomicBool,deadline:Instant)->Result<()> {
+    pub(super) fn wait(self,cancel:&AtomicBool,expected_main:&Path,deadline:Instant)->Result<()> {
         loop {
             if cancel.load(Ordering::Acquire) || self.stop.load(Ordering::Acquire) {
                 self.stop.store(true,Ordering::Release);
@@ -259,7 +259,9 @@ impl Admission {
                     // A ready message does not renew an expired/cancelled call
                     // if this thread was descheduled while waking from recv.
                     if cancel.load(Ordering::Acquire) || self.stop.load(Ordering::Acquire) || Instant::now()>=deadline {continue;}
-                    return result;
+                    return result.and_then(|main|if main==expected_main {Ok(())} else {
+                        self.stop.store(true,Ordering::Release);Err(refusal())
+                    });
                 },
                 Err(RecvTimeoutError::Disconnected)=>return Err(refusal()),
                 Err(RecvTimeoutError::Timeout)=>{},
@@ -345,11 +347,39 @@ impl Drop for RetirementQueue {
 pub(super) struct BuildInputs {
     root:PathBuf,owner:String,output:PathBuf,cache:PathBuf,main:String,
     revisions:BTreeMap<String,u64>,state:Option<Arc<ObserverState>>,worker:Option<JoinHandle<()>>,
-    sender:Option<SyncSender<Result<()>>>,stop:Arc<AtomicBool>,
+    sender:Option<SyncSender<Result<PathBuf>>>,stop:Arc<AtomicBool>,
     #[cfg(test)] pub(super) pause_on_bind:bool,
     #[cfg(test)] retirement_probe:Option<Box<dyn FnOnce()+Send>>,
 }
-fn capture_domain(root:&Path,output:&Path,cache:&Path,main:&str,stop:&AtomicBool,captures:&AtomicU64)->Result<(Exclusions,Snapshot)> {
+fn same_entry(a:&Metadata,ap:&Path,b:&Metadata,bp:&Path)->Result<bool> {
+    #[cfg(unix)] {use std::os::unix::fs::MetadataExt;let _=(ap,bp);Ok(a.dev()==b.dev() && a.ino()==b.ino())}
+    #[cfg(windows)] {
+        use std::os::windows::fs::OpenOptionsExt;let _=(a,b);
+        let left=OpenOptions::new().read(true).custom_flags(0x02200000).open(ap)?;
+        let right=OpenOptions::new().read(true).custom_flags(0x02200000).open(bp)?;
+        let left=windows_identity(&left)?;let right=windows_identity(&right)?;
+        Ok(left.volume==right.volume && left.index==right.index && left.created==right.created)
+    }
+    #[cfg(not(any(unix,windows)))] {let _=(a,ap,b,bp);Err(refusal())}
+}
+fn refuse_excluded_main_route(root:&Path,relative:&Path,excluded:&Exclusions)->Result<()> {
+    let mut route=root.to_owned();
+    for component in relative.components() {
+        route.push(component.as_os_str());let metadata=path_metadata(&route)?;
+        // Compare actual entries, never casefold names. This also covers a
+        // differently spelled private/configured alias on equivalent volumes.
+        for protected in &excluded.paths {
+            match fs::symlink_metadata(protected) {
+                Ok(other) if same_entry(&metadata,&route,&other,protected)?=>return Err(refusal()),
+                Ok(_)=>{},Err(error) if error.kind()==std::io::ErrorKind::NotFound=>{},
+                Err(error)=>return Err(error.into()),
+            }
+        }
+        if is_link(&metadata) {return Err(refusal());}
+    }
+    Ok(())
+}
+fn capture_domain(root:&Path,output:&Path,cache:&Path,main:&str,stop:&AtomicBool,captures:&AtomicU64)->Result<(Exclusions,Snapshot,PathBuf)> {
     if root.canonicalize()?!=root {return Err(refusal());}
     let mut excluded=Exclusions{paths:vec![root.join(".git"),root.join(".latexide")],routes:Vec::new()};
     for directory in [output,cache] {
@@ -357,6 +387,12 @@ fn capture_domain(root:&Path,output:&Path,cache:&Path,main:&str,stop:&AtomicBool
         if root.starts_with(&canonical) {return Err(refusal());}
         let identity=directory_identity(&path_metadata(&canonical)?,&canonical)?;
         let mut links=Vec::new();
+        let absolute=std::path::absolute(directory)?;let mut declared=PathBuf::new();
+        for component in absolute.components() {
+            declared.push(component.as_os_str());if !declared.is_absolute(){continue;}
+            let metadata=path_metadata(&declared)?;
+            if is_link(&metadata) {links.push((declared.clone(),Stamp::of(&metadata)?,fs::read_link(&declared)?));}
+        }
         // Anchor only this explicitly configured route at the physical project
         // root, including a system spelling alias. Never globally admit aliases.
         if let Some(anchor)=directory.ancestors().find(|ancestor|ancestor.canonicalize().ok().as_deref()==Some(root)) {
@@ -364,7 +400,7 @@ fn capture_domain(root:&Path,output:&Path,cache:&Path,main:&str,stop:&AtomicBool
             for component in directory.strip_prefix(anchor).map_err(|_|refusal())?.components() {
                 logical.push(component.as_os_str());let metadata=path_metadata(&logical)?;
                 if is_link(&metadata) {
-                    links.push((logical.clone(),Stamp::of(&metadata)?,fs::read_link(&logical)?));
+                    if !links.iter().any(|(path,_,_)|path==&logical) {links.push((logical.clone(),Stamp::of(&metadata)?,fs::read_link(&logical)?));}
                     excluded.paths.push(logical.clone());
                 }
             }
@@ -376,11 +412,12 @@ fn capture_domain(root:&Path,output:&Path,cache:&Path,main:&str,stop:&AtomicBool
     if relative.is_absolute() || relative.components().any(|part|matches!(part,std::path::Component::ParentDir|std::path::Component::Prefix(_)|std::path::Component::RootDir)) {return Err(refusal());}
     let main_route=root.join(relative);
     if excluded.contains(&main_route) {return Err(refusal());}
+    refuse_excluded_main_route(root,relative,&excluded)?;
     let main_path=main_route.canonicalize()?;
     if !main_path.starts_with(root) || excluded.contains(&main_path) {return Err(refusal());}
     let admitted=observe(root,&excluded,stop,captures)?;
     if !admitted.files.contains_key(&main_path) {return Err(refusal());}
-    Ok((excluded,admitted))
+    Ok((excluded,admitted,main_path))
 }
 impl BuildInputs {
     /// Memory-only preparation under the Runtime lock. Raw-byte admission and
@@ -394,7 +431,7 @@ impl BuildInputs {
     #[cfg(test)]
     pub(super) fn capture(workspace:&Workspace,compiler:&CompilerSettings,main:&str)->Result<Self> {
         let (mut value,admission)=Self::prepare(workspace,compiler,main);value.bind("fixture")?;
-        admission.wait(&AtomicBool::new(false),Instant::now()+Duration::from_secs(2))?;Ok(value)
+        admission.wait(&AtomicBool::new(false),&workspace.root().join(main).canonicalize()?,Instant::now()+Duration::from_secs(2))?;Ok(value)
     }
     pub(super) fn terminal_stop_flag(&self)->Arc<AtomicBool> {Arc::clone(&self.stop)}
     fn signal_stop(&self) {
@@ -414,7 +451,7 @@ impl BuildInputs {
         let worker=thread::Builder::new().name("build-input-observer".into()).spawn(move || {
             #[cfg(test)] pause_observer(&shared);
             let captured=capture_domain(&root,&output,&cache,&main,&shared.stop,&shared.raw_captures);
-            let (excluded,admitted)=match captured {
+            let (excluded,admitted,main_path)=match captured {
                 Ok(value) if !shared.stop.load(Ordering::Acquire)=>value,
                 result=>{
                     shared.stale.store(true,Ordering::Release);
@@ -423,7 +460,7 @@ impl BuildInputs {
                 }
             };
             shared.input_count.store(admitted.files.len() as u64,Ordering::Release);
-            shared.ready.store(true,Ordering::Release);let _=sender.send(Ok(()));
+            shared.ready.store(true,Ordering::Release);let _=sender.send(Ok(main_path));
             while !shared.stop.load(Ordering::Acquire) && !shared.stale.load(Ordering::Acquire) {
                 #[cfg(test)] pause_observer(&shared);
                 if shared.stop.load(Ordering::Acquire) {break;}

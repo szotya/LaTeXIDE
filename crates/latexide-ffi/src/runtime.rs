@@ -115,6 +115,16 @@ impl Runtime {
         Ok(None)
     }
 
+    fn register_started_build(&mut self,id:String,inputs:build_inputs::BuildInputs,sources:Vec<(String,u64)>,retirement:Option<build_inputs::RetirementPermit>)->Result<(),CoreError> {
+        match self.remember_build(id.clone(),inputs,sources,retirement) {
+            Ok(retired)=>{
+                self.retired_build_inputs.extend(retired);
+                self.supervisor.finish_registration(&id,true)
+            }
+            Err(error)=>{self.supervisor.finish_registration(&id,false)?;Err(error)}
+        }
+    }
+
     fn operation(&self, id: &str) -> Result<Value, CoreError> {
         let status = self.supervisor.status(id).ok_or_else(|| {
             CoreError::new("operation_not_found", "Nincs ilyen fordítási művelet.")
@@ -431,14 +441,11 @@ impl Runtime {
                     output_directory: compiler.output.clone(),
                     timeout: compiler.timeout,
                     backend: compiler.backend,
-                },move |cancel,deadline|admission.wait(cancel,deadline),move |usable_pdf| {
+                },move |cancel,source,deadline|admission.wait(cancel,source,deadline),move |usable_pdf| {
                     if !usable_pdf {terminal_stop.store(true,std::sync::atomic::Ordering::Release);}
                 })?;
                 let sources=sources.into_iter().map(|document|(document.id,document.revision)).collect();
-                match self.remember_build(id.clone(),inputs,sources,retirement) {
-                    Ok(retired)=>self.retired_build_inputs.extend(retired),
-                    Err(error)=>{let _=self.supervisor.cancel(&id);return Err(error);}
-                }
+                self.register_started_build(id.clone(),inputs,sources,retirement)?;
                 Ok(json!({"id":id}))
             }
             Request::CancelBuild { id } => {

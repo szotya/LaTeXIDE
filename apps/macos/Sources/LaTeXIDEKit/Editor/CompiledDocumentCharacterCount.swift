@@ -68,6 +68,7 @@ struct CompiledDocumentRequest: Equatable, Sendable {
     // Keep the POSIX spelling that was admitted. Foundation standardization
     // may reintroduce a system alias, which O_NOFOLLOW_ANY must reject.
     let physicalPath: String
+    let admittedPath: String
 
     init(workspace: UUID, root: URL, operation: String, path: String) throws {
         guard !operation.isEmpty, operation.utf8.allSatisfy({
@@ -90,7 +91,7 @@ struct CompiledDocumentRequest: Equatable, Sendable {
             throw CompiledDocumentCountFailure.invalidArtifact
         }
         self.workspace = workspace; self.operation = operation
-        self.physicalPath = artifact; self.url = URL(fileURLWithPath: artifact)
+        self.physicalPath = artifact; self.admittedPath = path; self.url = URL(fileURLWithPath: artifact)
     }
 
     private static func physicalDirectory(_ path: String) throws -> String {

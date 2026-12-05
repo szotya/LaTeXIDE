@@ -179,7 +179,7 @@ fn build_retention_follows_admission_fifo_even_when_clock_ids_sort_backwards() {
         let(inputs,admission)=BuildInputs::prepare(&f.runtime.workspace,&f.settings(),"main.tex");
         let reservation=f.runtime.reserve_build_retirement().unwrap();
         drop(f.runtime.remember_build(id.into(),inputs,Vec::new(),reservation).unwrap());
-        admission.wait(&AtomicBool::new(false),Instant::now()+Duration::from_secs(2)).unwrap();
+        admission.wait(&AtomicBool::new(false),&f.root.join("project/main.tex"),Instant::now()+Duration::from_secs(2)).unwrap();
     }
     assert_eq!(f.runtime.build_order.iter().map(String::as_str).collect::<Vec<_>>(),ids[2..]);
     assert_eq!(f.runtime.build_inputs.len(),8);assert_eq!(f.runtime.build_revisions.len(),8);
@@ -273,7 +273,8 @@ fn configured_output_cache_alias_roles_admit_but_retarget_or_other_links_refuse(
     // A fresh admitted fixture prevents the earlier cache retarget from
     // masking the independent same-target output-alias replacement guard.
     let same=BuildInputs::capture(&f.runtime.workspace,&settings,"main.tex").unwrap();
-    fs::remove_file(&output_alias).unwrap();symlink(&out,&output_alias).unwrap();
+    let replacement=f.root.join("replacement-output-alias");symlink(&out,&replacement).unwrap();
+    fs::rename(&replacement,&output_alias).unwrap(); // same filesystem, no missing-name interval
     wait_stale(&same,&f.runtime.workspace);
 }
 
@@ -309,7 +310,7 @@ fn shared_dispatch_releases_authoritative_lock_before_retired_observer_join() {
                     }));
                 }
                 let retired=runtime.remember_build(index.to_string(),inputs,Vec::new(),reservation).unwrap();runtime.retired_build_inputs.extend(retired);
-                admission.wait(&AtomicBool::new(false),Instant::now()+Duration::from_secs(2)).unwrap();
+                admission.wait(&AtomicBool::new(false),&f.root.join("project/main.tex"),Instant::now()+Duration::from_secs(2)).unwrap();
                 if index==0 {first_state=Some(Arc::clone(runtime.build_inputs["0"].state.as_ref().unwrap()));}
             }
             assert_eq!(runtime.build_order.len(),8);assert_eq!(runtime.retired_build_inputs.len(),1);
@@ -346,6 +347,9 @@ fn excluded_main_route_refuses_before_resolving_an_ordinary_source() {
     symlink("../main.tex",f.root.join("project/.latexide/main.tex")).unwrap();
     assert!(BuildInputs::capture(&f.runtime.workspace,&f.settings(),".latexide/main.tex").is_err());
     assert!(BuildInputs::capture(&f.runtime.workspace,&f.settings(),".latexide/../main.tex").is_err());
+    // On equivalent-name filesystems this reaches the same private directory;
+    // case-sensitive hosts instead verify ordinary missing-route refusal.
+    assert!(BuildInputs::capture(&f.runtime.workspace,&f.settings(),".LaTeXiDe/main.tex").is_err());
     let admitted=f.capture();assert!(!admitted.stale(&f.runtime.workspace,"fixture"));
 }
 
@@ -400,6 +404,57 @@ fn expired_absolute_admission_refuses_even_an_already_successful_capture() {
     wait_flag(&inputs.state.as_ref().unwrap().ready);
     // A ready positive result must not renew the caller's expired deadline.
     let deadline=Instant::now();
-    let error=admission.wait(&AtomicBool::new(false),deadline).err().unwrap();
+    let error=admission.wait(&AtomicBool::new(false),&f.root.join("project/main.tex"),deadline).err().unwrap();
     assert_eq!(error.code,"build_input_timeout");assert!(inputs.stop.load(Ordering::Acquire));
+}
+
+
+#[cfg(unix)]
+#[test]
+fn external_configured_alias_identity_is_observed_without_exempting_source_links() {
+    use std::os::unix::fs::symlink;
+    let f=Fixture::new();let out=f.root.join("outside-output");fs::create_dir(&out).unwrap();
+    let alias=f.root.join("outside-alias");symlink(&out,&alias).unwrap();
+    let mut settings=f.settings();settings.output=alias.clone();
+    let inputs=BuildInputs::capture(&f.runtime.workspace,&settings,"main.tex").unwrap();
+    fs::write(out.join("generated.pdf"),b"generated").unwrap();wait_fresh_observation_after_write(&inputs,&f.runtime.workspace,"fixture");
+    let replacement=f.root.join("replacement-outside-alias");symlink(&out,&replacement).unwrap();
+    fs::rename(replacement,&alias).unwrap();wait_stale(&inputs,&f.runtime.workspace);
+    symlink(f.root.join("project/chapter.tex"),f.root.join("project/unrelated-source-link")).unwrap();
+    assert!(BuildInputs::capture(&f.runtime.workspace,&settings,"main.tex").is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn selected_main_mismatch_refuses_regular_replacement_before_admission() {
+    use std::os::unix::fs::{symlink,PermissionsExt};
+    let mut f=Fixture::new();let compiler=f.root.join("compiler");
+    fs::write(&compiler,"#!/bin/sh\nprintf launched > should-not-launch\n").unwrap();
+    fs::set_permissions(&compiler,fs::Permissions::from_mode(0o700)).unwrap();
+    let project=f.root.join("project");let draft=project.join("draft.tex");fs::write(&draft,b"draft").unwrap();
+    fs::remove_file(project.join("main.tex")).unwrap();symlink("draft.tex",project.join("main.tex")).unwrap();
+    let settings=f.settings();let(inputs,admission)=BuildInputs::prepare(&f.runtime.workspace,&settings,"main.tex");
+    let(tx,rx)=std::sync::mpsc::channel();
+    let id=f.runtime.supervisor.start_with_preflight_and_terminal(latexide_build::BuildRequest{root:project.clone(),main_file:"main.tex".into(),compiler_path:compiler,cache_directory:settings.cache,output_directory:settings.output,timeout:settings.timeout,backend:settings.backend},move|cancel,source,deadline|{tx.send(source.to_owned()).unwrap();admission.wait(cancel,source,deadline)},|_|{}).unwrap();
+    assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(),draft);
+    let replacement=f.root.join("replacement-main");fs::write(&replacement,b"regular main").unwrap();fs::rename(replacement,project.join("main.tex")).unwrap();
+    f.runtime.register_started_build(id.clone(),inputs,Vec::new(),None).unwrap();
+    let deadline=Instant::now()+Duration::from_secs(2);
+    loop {let status=f.runtime.supervisor.status(&id).unwrap();if status.state.is_terminal(){assert_eq!(status.state,latexide_build::BuildState::Failed);assert!(status.log.contains("build_inputs_unavailable"));break;}assert!(Instant::now()<deadline);thread::sleep(Duration::from_millis(1));}
+    assert!(!project.join("should-not-launch").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn refused_observer_registration_preserves_all_previous_operation_statuses() {
+    let mut f=Fixture::new();let mut old=Vec::new();for _ in 0..8 {old.push(f.build());}
+    let settings=f.settings();let prebound=f.capture();let retirement=f.runtime.reserve_build_retirement().unwrap();
+    let id=f.runtime.supervisor.start_with_preflight_and_terminal(latexide_build::BuildRequest{root:f.root.join("project"),main_file:"main.tex".into(),compiler_path:settings.path,cache_directory:settings.cache,output_directory:settings.output,timeout:settings.timeout,backend:settings.backend},|_,_,_|Err(refusal()),|_|{}).unwrap();
+    // A real bind refusal on an already-bound observer exercises the same host
+    // rollback as OS observer-spawn failure, without exhausting OS resources.
+    assert!(f.runtime.register_started_build(id.clone(),prebound,Vec::new(),retirement).is_err());
+    assert!(f.runtime.supervisor.status(&id).is_none());assert_eq!(f.runtime.build_order.len(),8);
+    for operation in &old {assert!(f.runtime.supervisor.status(operation).is_some());assert!(f.runtime.operation(operation).is_ok());}
+    assert_eq!(f.runtime.build_order.iter().cloned().collect::<Vec<_>>(),old);
+    assert_eq!(f.runtime.retirement_queue.pending(),0);
 }
