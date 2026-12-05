@@ -170,11 +170,21 @@ enum CompiledDocumentCountControls {
             do { _ = try CompiledDocumentRequest(workspace: UUID(), root: root, operation: "generation", path: path); throw Failure(description: "Arbitrary/stale generation PDF admitted") }
             catch is CompiledDocumentCountFailure { }
         }
+        // Change only an intermediate component after the request was admitted.
+        // A leaf-only O_NOFOLLOW open would still accept this regular PDF.
+        let parent = expected.deletingLastPathComponent()
+        let retained = parent.appendingPathExtension("retained")
+        try FileManager.default.moveItem(at: parent, to: retained)
+        try FileManager.default.createSymbolicLink(at: parent, withDestinationURL: retained)
+        do { _ = try CompiledDocumentArtifact.load(good); throw Failure(description: "Redirected generation parent admitted") }
+        catch is CompiledDocumentCountFailure { }
+        try FileManager.default.removeItem(at: parent)
+        try FileManager.default.moveItem(at: retained, to: parent)
         try FileManager.default.removeItem(at: expected)
         try FileManager.default.createSymbolicLink(at: expected, withDestinationURL: root.appendingPathComponent("outside.pdf"))
         do { _ = try CompiledDocumentArtifact.load(good); throw Failure(description: "Symlink PDF admitted") }
         catch is CompiledDocumentCountFailure { }
-        observe("generation_path_refusals", ["positive_sha256": fixtureSHA256, "refused_paths": 3, "symlink_refused": true])
+        observe("generation_path_refusals", ["positive_sha256": fixtureSHA256, "refused_paths": 3, "symlink_refused": true, "redirected_parent_refused": true])
     }
 
     @MainActor static func testSourceModesAndPreferences() throws {

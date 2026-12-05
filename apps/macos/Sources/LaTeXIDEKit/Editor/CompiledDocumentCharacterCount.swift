@@ -93,7 +93,7 @@ struct CompiledDocumentArtifact: Sendable {
     let countFailure: CompiledDocumentCountFailure?
 
     static func load(_ request: CompiledDocumentRequest) throws -> Self {
-        let fd = Darwin.open(request.url.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+        let fd = Darwin.open(request.url.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW_ANY | O_NONBLOCK)
         guard fd >= 0 else { throw CompiledDocumentCountFailure.invalidArtifact }
         let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { try? file.close() }

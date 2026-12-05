@@ -362,6 +362,13 @@ class F05Model(Model):
         return self.record
 
 class P01NamespaceTests(unittest.TestCase):
+    def core_p18_record(self,m,p):
+        envelope=p['normal'][1]
+        self.assertEqual(envelope['variant'],m.a.CORE_NORMAL_VARIANT)
+        self.assertEqual(envelope['plan'][0]['family'],'core-p18')
+        path=Path(envelope['records'][0]['path'])
+        return path,m.a.read(path)
+
     def test_synthetic_process_transcripts_keep_LF_under_windows_translation(self):
         m=Model(self);actual=Path.open
         def windows_text_open(path,mode='r',*args,**kwargs):
@@ -394,7 +401,7 @@ class P01NamespaceTests(unittest.TestCase):
         # security controlled-fixture-only child. Every original role remains.
         self.assertEqual(len(m.normal_envs),4)
         self.assertEqual([Path(env['LATEXIDE_P18_PHASE2_ROOT']).parent.name for env in m.normal_envs],
-            ['p18-normal-0','p18-normal-1','p18-normal-2-p000','p18-normal-2-p001'])
+            ['p18-normal-0','p18-normal-1-p000','p18-normal-2-p000','p18-normal-2-p001'])
         self.assertEqual([row['family'] for row in p['normal'][2]['plan']],
             ['security-p18','security-methods-0'])
         for env in m.normal_envs:
@@ -440,17 +447,18 @@ class P01NamespaceTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError,'source/binary/nonce/argv/proof'):m.validate(p)
 
     def test_missing_raw_phase_proof_fails_with_refreshed_log_hash(self):
-        m=Model(self);m.enable_p18();p=m.capture();row=p['normal'][1];log=Path(row['log']['path'])
+        m=Model(self);m.enable_p18();p=m.capture();path,row=self.core_p18_record(m,p);log=Path(row['log']['path'])
         raw=log.read_text();log.write_text('\n'.join(line for line in raw.splitlines() if not line.startswith('P18_PHASE2_'))+'\n')
         row['log']['sha256']=hashlib.sha256(log.read_bytes()).hexdigest()
-        (Path(p['scratch'])/'normal-1.json').write_text(json.dumps(row))
+        path.write_text(json.dumps(row));path.chmod(0o600);p['normal'][1]['records'][0]=m.a.binding(path)
         with self.assertRaisesRegex(ValueError,'Missing/stale P18 invocation proof'):m.validate(p)
 
     def test_namespace_symlink_and_missing_pdf_proof_fail(self):
         for fault in ('symlink','missing-pdf','toolkit-change','missing-provision'):
             with self.subTest(fault=fault):
                 m=Model(self);m.enable_p18();p=m.capture()
-                phase=Path(p['normal'][1]['p18_namespace']['environment']['LATEXIDE_P18_PHASE2_ROOT'])
+                _,row=self.core_p18_record(m,p)
+                phase=Path(row['p18_namespace']['environment']['LATEXIDE_P18_PHASE2_ROOT'])
                 if fault=='symlink':
                     retained=phase.with_name('phase2-retained');phase.rename(retained)
                     try:phase.symlink_to(retained,target_is_directory=True)
@@ -496,9 +504,10 @@ class P01NamespaceTests(unittest.TestCase):
 
     def test_final_seal_detects_added_output_after_normal_observation(self):
         m=Model(self);m.enable_p18();p=m.capture()
-        output=p['normal_observations'][1]['p18_namespace']['outputs']['2']
+        _,row=self.core_p18_record(m,p)
+        output=row['p18_namespace']['outputs']['2']
         (Path(output['directories'][0]['path'])/'late-proof').write_bytes(b'late foreign evidence')
-        with self.assertRaisesRegex(ValueError,'Late P18 output inventory changed'):m.a._normal_final(p)
+        with self.assertRaisesRegex(ValueError,'Late P18 output inventory changed|P18 normal namespace/proof changed'):m.a._normal_final(p)
 
 class ScopedCIRegressionTests(unittest.TestCase):
     def test_catalog_final_helper_pin_accepts_bytes_and_rejects_wrong_missing_stale(self):
@@ -1342,13 +1351,13 @@ class FFIPartitionEndToEndTests(unittest.TestCase):
     """
     def model(self, image_kind="ffi"):
         m=Model(self);original=m.execute
-        target='latexide_ffi' if image_kind=='ffi' else 'security_policy_contract'
+        target={'ffi':'latexide_ffi','security':'security_policy_contract','core':'latexide_core'}[image_kind]
         binary=m.target/('debug/deps/'+target+'-abcdef0123456789')
         binary.write_bytes(b'INERT FFI UNIT IMAGE, NEVER EXECUTED');binary.chmod(0o700)
         if os.name=='nt':
             actual_mode=m.a._mode
             self.enterContext(patch.object(m.a,'_mode',side_effect=lambda p:0o700 if Path(p).resolve(strict=False)==binary.resolve() else actual_mode(p)))
-        source=m.root/('crates/latexide-ffi/src/lib.rs' if image_kind=='ffi' else 'crates/latexide-core/tests/security_policy_contract.rs');source.parent.mkdir(parents=True,exist_ok=True)
+        source=m.root/{'ffi':'crates/latexide-ffi/src/lib.rs','security':'crates/latexide-core/tests/security_policy_contract.rs','core':'crates/latexide-core/src/lib.rs'}[image_kind];source.parent.mkdir(parents=True,exist_ok=True)
         source.write_bytes(b'INERT SOURCE ROLE ONLY; NOT RUST')
         methods=[f'partition_contract::method_{i:03}' for i in range(40)]
         def execute(name,argv,cwd,log,timeout,env=None):
@@ -1375,7 +1384,7 @@ class FFIPartitionEndToEndTests(unittest.TestCase):
                 'duration_ms':1,'child_pid':9000+len(m.calls),'parent_pid':os.getpid(),'log':{'kind':'command_log','path':str(log),'sha256':hashlib.sha256(log.read_bytes()).hexdigest()}}
         m.execute=execute;proof=m.capture();qualified=m.validate()
         self.assertEqual(qualified['normal_methods'],41)
-        envelope=proof['normal'][1];self.assertEqual(envelope['variant'],m.a.FFI_NORMAL_VARIANT if image_kind=="ffi" else m.a.SECURITY_NORMAL_VARIANT)
+        envelope=proof['normal'][1];self.assertEqual(envelope['variant'],{"ffi":m.a.FFI_NORMAL_VARIANT,"security":m.a.SECURITY_NORMAL_VARIANT,"core":m.a.CORE_NORMAL_VARIANT}[image_kind])
         self.assertEqual([len(x['methods']) for x in envelope['plan']],[16,16,8])
         self.assertEqual(sorted(n for x in envelope['plan'] for n in x['methods']),methods)
         self.assertEqual(len([x for x in m.calls if x[0].startswith('normal-1-p')]),3)
@@ -1543,5 +1552,45 @@ class FFIPartitionEndToEndTests(unittest.TestCase):
         path.write_text(json.dumps(row));path.chmod(0o600);envelope["records"][1]=m.a.binding(path)
         with self.assertRaisesRegex(ValueError,"Unbound P18 output in FFI partition|Unexpected P18 output from fixture-only child"):
             m.validate(p)
+
+    def test_core_partition_full_coverage_and_strict_mutants(self):
+        import copy
+        m,original=self.model("core")
+        for fault in ("missing", "duplicate", "unknown", "variant", "parent", "timeout", "duration", "source"):
+            p=copy.deepcopy(original)
+            if fault=="missing":p["normal"][1]["plan"].pop()
+            elif fault=="duplicate":p["normal"][1]["plan"].append(copy.deepcopy(p["normal"][1]["plan"][0]))
+            elif fault=="unknown":p["normal"][1]["plan"][0]["methods"][0]="unknown::injected"
+            elif fault=="variant":p["normal"][1]["variant"]=m.a.SECURITY_NORMAL_VARIANT
+            elif fault=="source":p["normal"][1]["binding"]["source_sha256"]="0"*64
+            else:
+                path,row=self.child(m,p)
+                if fault=="parent":row["parent_pid"]+=1
+                elif fault=="duration":row["duration_ms"]=10094
+                else:row.update(status="timed_out",exit_code=-9,timed_out=True,duration_ms=10001)
+                self.reseal_child(m,p,path,row)
+            with self.subTest(fault=fault):self.refused(m,p)
+
+    def test_core_partition_p18_pair_and_fixture_only_namespaces(self):
+        m=Model(self);m.enable_p18()
+        m.p18_images["core-unit"]["ids"]=sorted(m.p18_images["core-unit"]["ids"]+
+            [f"core_extra::method_{i:03}" for i in range(40)])
+        proof=m.capture();qualified=m.validate()
+        self.assertEqual(qualified["normal_methods"],47)
+        index=next(i for i,img in enumerate(proof["images"]) if img["target"]=="latexide_core")
+        envelope=proof["normal"][index]
+        self.assertEqual(envelope["variant"],m.a.CORE_NORMAL_VARIANT)
+        self.assertEqual([x["family"] for x in envelope["plan"]],
+            ["core-p18","core-methods-0","core-methods-1","core-methods-2"])
+        self.assertEqual([len(x["methods"]) for x in envelope["plan"]],[2,16,16,8])
+        for i,ref in enumerate(envelope["records"]):
+            row=m.a.read(ref["path"])
+            self.assertEqual(row["requested_timeout"],10)
+            self.assertEqual(set(row["p18_namespace"]["outputs"]),{"2","3"} if i==0 else set())
+            self.assertTrue(all(k in row["p18_namespace"]["environment"] for k in m.a.P18_ENV))
+        ref=envelope["records"][0];path=Path(ref["path"]);row=m.a.read(path)
+        row["p18_namespace"]["environment"]["LATEXIDE_P18_FIXTURE_NONCE"]="0"*64
+        path.write_text(json.dumps(row));path.chmod(0o600);envelope["records"][0]=m.a.binding(path)
+        with self.assertRaises(ValueError):m.validate(proof)
 
 if __name__=='__main__':unittest.main()

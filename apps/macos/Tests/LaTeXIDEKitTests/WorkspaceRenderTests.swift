@@ -16,7 +16,7 @@ final class WorkspaceRenderTests: XCTestCase {
         let project = repository.appendingPathComponent("evidence/ui-redesign/demo-project")
         let buildData = try Data(contentsOf: repository.appendingPathComponent("evidence/ui-redesign/demo-build.json"))
         let build = try JSONSerialization.jsonObject(with: buildData) as! [String: Any]
-        let store = WorkspaceStore(); store.open(project)
+        let store = WorkspaceStore(automaticallyPoll: false); store.open(project)
         XCTAssertNil(store.failure)
         store.select("chapters/modell.tex"); store.select("references.bib"); store.select("main.tex")
         // Controlled fixture, not a Runtime completion: copy the explicitly
