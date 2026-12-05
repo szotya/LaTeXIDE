@@ -752,6 +752,12 @@ fn configured_route_binds_links_reached_through_another_links_target() {
     assert!(result.is_ok(),"configured link target chain was treated as unrelated source: {:?}",result.as_ref().err());
     let inputs=result.unwrap();fs::write(actual.join("generated.pdf"),b"own generated output").unwrap();
     wait_fresh_observation_after_write(&inputs,&f.runtime.workspace,"fixture");
+    // A caller-supplied trailing separator must still bind the link node, not
+    // turn its no-follow metadata query into an implicit target-directory query.
+    settings.output=outside.join("");
+    let trailing=BuildInputs::capture(&f.runtime.workspace,&settings,"main.tex").unwrap();
+    assert!(!trailing.stale(&f.runtime.workspace,"fixture"));drop(trailing);
+    settings.output=outside.clone();
     let sibling=project.join("unrelated");symlink(&actual,&sibling).unwrap();
     assert!(BuildInputs::capture(&f.runtime.workspace,&settings,"main.tex").is_err());
     fs::remove_file(sibling).unwrap();drop(inputs);

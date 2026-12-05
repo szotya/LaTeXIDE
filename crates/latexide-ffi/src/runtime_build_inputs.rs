@@ -412,7 +412,7 @@ pub(super) struct BuildInputs {
     #[cfg(test)] retirement_probe:Option<Box<dyn FnOnce()+Send>>,
 }
 fn declared_route_entries(directory:&Path)->Result<Vec<PathBuf>> {
-    let absolute=std::path::absolute(directory)?;
+    let absolute:PathBuf=std::path::absolute(directory)?.components().collect();
     // Enumerate complete named entries, never a partial Windows prefix. A
     // verbatim drive prefix alone has an implicit root in Rust path parsing.
     // The volume/destination anchor remains bound by directory_identity.
@@ -432,7 +432,8 @@ fn configured_route_links(directory:&Path,stop:&AtomicBool)->Result<Vec<(PathBuf
                 let target=fs::read_link(&declared)?;let stamp=Stamp::of(&metadata)?;
                 let mut resolved=if target.is_absolute() {target.clone()}
                     else {declared.parent().ok_or_else(refusal)?.join(&target)};
-                resolved.push(pending.strip_prefix(&declared).map_err(|_|refusal())?);
+                let remainder=pending.strip_prefix(&declared).map_err(|_|refusal())?;
+                if !remainder.as_os_str().is_empty() {resolved.push(remainder);}
                 links.push((declared,stamp,target));next=Some(resolved);break;
             }
         }
