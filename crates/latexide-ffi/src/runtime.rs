@@ -48,6 +48,7 @@ pub struct Runtime {
     build_revisions: BTreeMap<String, Vec<(String, u64)>>,
     build_inputs: BTreeMap<String, build_inputs::BuildInputs>,
     build_order: VecDeque<String>,
+    retired_build_inputs: Vec<build_inputs::BuildInputs>,
     #[cfg(test)] test_pause_build_observer:bool,
     composition: Option<String>,
 }
@@ -76,22 +77,35 @@ impl Runtime {
             build_revisions: BTreeMap::new(),
             build_inputs: BTreeMap::new(),
             build_order: VecDeque::new(),
+            retired_build_inputs: Vec::new(),
             #[cfg(test)] test_pause_build_observer:false,
             composition: None,
         }
     }
 
-    fn remember_build(&mut self,id:String,mut inputs:build_inputs::BuildInputs,sources:Vec<(String,u64)>)->Result<(),CoreError> {
+    // Both shared entrypoints move their existing guard here. Reap only after
+    // releasing it, so observer retirement cannot hold the authoritative lock.
+    pub(crate) fn dispatch_locked(mut runtime:std::sync::MutexGuard<'_,Self>,request:Request,origin:&str)->Reply {
+        let reply=runtime.dispatch(request,origin);
+        let retired=std::mem::take(&mut runtime.retired_build_inputs);
+        drop(runtime);
+        drop(retired); // BuildInputs::Drop still stops, unparks and joins.
+        reply
+    }
+
+    fn remember_build(&mut self,id:String,mut inputs:build_inputs::BuildInputs,sources:Vec<(String,u64)>)->Result<Vec<build_inputs::BuildInputs>,CoreError> {
         inputs.bind(&id)?;
+        let mut retired=Vec::new();
         self.build_revisions.insert(id.clone(),sources);
-        self.build_inputs.insert(id.clone(),inputs);
+        if let Some(replaced)=self.build_inputs.insert(id.clone(),inputs) {retired.push(replaced);}
         self.build_order.push_back(id);
         while self.build_order.len()>8 {
             if let Some(old)=self.build_order.pop_front() {
-                self.build_revisions.remove(&old);self.build_inputs.remove(&old);
+                self.build_revisions.remove(&old);
+                if let Some(inputs)=self.build_inputs.remove(&old) {retired.push(inputs);}
             }
         }
-        Ok(())
+        Ok(retired)
     }
 
     fn operation(&self, id: &str) -> Result<Value, CoreError> {
@@ -410,9 +424,9 @@ impl Runtime {
                     backend: compiler.backend,
                 },move |cancel,timeout|admission.wait(cancel,timeout))?;
                 let sources=sources.into_iter().map(|document|(document.id,document.revision)).collect();
-                if let Err(error)=self.remember_build(id.clone(),inputs,sources) {
-                    let _=self.supervisor.cancel(&id);
-                    return Err(error);
+                match self.remember_build(id.clone(),inputs,sources) {
+                    Ok(retired)=>self.retired_build_inputs.extend(retired),
+                    Err(error)=>{let _=self.supervisor.cancel(&id);return Err(error);}
                 }
                 Ok(json!({"id":id}))
             }

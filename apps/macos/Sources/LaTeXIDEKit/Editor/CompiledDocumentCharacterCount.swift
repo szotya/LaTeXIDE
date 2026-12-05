@@ -74,7 +74,10 @@ struct CompiledDocumentRequest: Equatable, Sendable {
         let supplied = URL(fileURLWithPath: path).standardizedFileURL
         guard supplied.pathExtension.lowercased() == "pdf" else { throw CompiledDocumentCountFailure.invalidArtifact }
         let rootPath = try Self.physicalDirectory(root.path)
-        let expected = (rootPath == "/" ? "" : rootPath) + "/.latexide/builds/" + operation
+        // The configured output root may be an admitted alias. Resolve only
+        // that root; a redirected generation below it must still be refused.
+        let outputRoot = try Self.physicalDirectory((rootPath == "/" ? "" : rootPath) + "/.latexide/builds")
+        let expected = (outputRoot == "/" ? "" : outputRoot) + "/" + operation
         let parent = try Self.physicalDirectory(supplied.deletingLastPathComponent().path)
         guard parent == expected else { throw CompiledDocumentCountFailure.invalidArtifact }
         let artifact = parent + "/" + supplied.lastPathComponent

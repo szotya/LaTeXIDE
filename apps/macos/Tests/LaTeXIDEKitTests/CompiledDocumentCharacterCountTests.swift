@@ -179,6 +179,36 @@ enum CompiledDocumentCountControls {
             let artifact = try CompiledDocumentArtifact.load(request)
             try require(request.url == good.url && artifact.identity.sha256 == fixtureSHA256 && artifact.data == fixturePDF && artifact.count?.excludingWhitespace == 9, "Own project alias changed PDF/count identity")
         }
+        // An explicitly configured output-root alias is a different role
+        // from a redirected generation or PDF leaf below that root.
+        let builds = root.appendingPathComponent(".latexide/builds")
+        let output = root.deletingLastPathComponent().appendingPathComponent(root.lastPathComponent + "-output")
+        try FileManager.default.moveItem(at: builds, to: output)
+        defer { try? FileManager.default.removeItem(at: output) }
+        try FileManager.default.createSymbolicLink(at: builds, withDestinationURL: output)
+        for spelling in [expected.path, output.appendingPathComponent("generation/main.pdf").path] {
+            let request = try CompiledDocumentRequest(workspace: good.workspace, root: root, operation: "generation", path: spelling)
+            let artifact = try CompiledDocumentArtifact.load(request)
+            try require(artifact.identity.sha256 == fixtureSHA256 && artifact.data == fixturePDF && artifact.count?.excludingWhitespace == 9, "Configured output alias rejected the genuine PDF/count")
+        }
+        let aliasedGeneration = output.appendingPathComponent("generation")
+        let retainedGeneration = output.appendingPathComponent("retained")
+        try FileManager.default.moveItem(at: aliasedGeneration, to: retainedGeneration)
+        try FileManager.default.createSymbolicLink(at: aliasedGeneration, withDestinationURL: retainedGeneration)
+        do { _ = try CompiledDocumentRequest(workspace: good.workspace, root: root, operation: "generation", path: expected.path); throw Failure(description: "Output alias admitted a redirected generation") }
+        catch is CompiledDocumentCountFailure { }
+        try FileManager.default.removeItem(at: aliasedGeneration)
+        try FileManager.default.moveItem(at: retainedGeneration, to: aliasedGeneration)
+        let outputPDF = aliasedGeneration.appendingPathComponent("main.pdf")
+        let retainedPDF = aliasedGeneration.appendingPathComponent("retained.pdf")
+        try FileManager.default.moveItem(at: outputPDF, to: retainedPDF)
+        try FileManager.default.createSymbolicLink(at: outputPDF, withDestinationURL: retainedPDF)
+        do { _ = try CompiledDocumentRequest(workspace: good.workspace, root: root, operation: "generation", path: expected.path); throw Failure(description: "Output alias admitted a PDF-leaf symlink") }
+        catch is CompiledDocumentCountFailure { }
+        try FileManager.default.removeItem(at: outputPDF)
+        try FileManager.default.moveItem(at: retainedPDF, to: outputPDF)
+        try FileManager.default.removeItem(at: builds)
+        try FileManager.default.moveItem(at: output, to: builds)
         for path in [root.appendingPathComponent("main.pdf").path, root.appendingPathComponent(".latexide/builds/other/main.pdf").path, "main.pdf", expected.path + "\0ignored"] {
             do { _ = try CompiledDocumentRequest(workspace: UUID(), root: root, operation: "generation", path: path); throw Failure(description: "Arbitrary/stale generation PDF admitted") }
             catch is CompiledDocumentCountFailure { }

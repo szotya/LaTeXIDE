@@ -137,11 +137,11 @@ impl Session {
                         stopjoin_observer::authenticated(&state, stopping.load(Ordering::Acquire));
                         if stopping.load(Ordering::Acquire) { break 'worker; }
                         match state.try_lock() {
-                            Ok(mut runtime) => {
+                            Ok(runtime) => {
                                 if stopping.load(Ordering::Acquire) { break 'worker; }
                                 #[cfg(all(test, target_os = "macos"))]
                                 stopjoin_observer::dispatch(&state, stopping.load(Ordering::Acquire));
-                                runtime.dispatch(envelope.request, "agent")
+                                Runtime::dispatch_locked(runtime,envelope.request,"agent")
                             },
                             Err(std::sync::TryLockError::WouldBlock) => Reply::failure(CoreError::new("runtime_busy", "A dokumentummotor foglalt; próbáld újra.")),
                             Err(std::sync::TryLockError::Poisoned(_)) => Reply::failure(CoreError::new("runtime_unavailable", "A dokumentummotor nem érhető el.")),

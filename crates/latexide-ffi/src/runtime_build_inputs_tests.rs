@@ -191,6 +191,7 @@ fn status_reads_cached_state_without_hashing_or_waiting_for_paused_observer() {
     let mut f=Fixture::new();let id=f.build();let state=Arc::clone(f.runtime.build_inputs[&id].state.as_ref().unwrap());
     state.pause.store(true,Ordering::Release);f.runtime.build_inputs[&id].worker.as_ref().unwrap().thread().unpark();wait_flag(&state.paused);
     let captures=state.raw_captures.load(Ordering::Acquire);assert_eq!(captures,1);
+    let completed=state.completed.load(Ordering::Acquire);
     let(tx,rx)=std::sync::mpsc::channel();
     thread::scope(|scope| {
         let worker=scope.spawn(|| {
@@ -201,6 +202,11 @@ fn status_reads_cached_state_without_hashing_or_waiting_for_paused_observer() {
         state.pause.store(false,Ordering::Release);
         assert!(responsive,"status waited on a paused observation worker");worker.join().unwrap();
     });
+    let deadline=Instant::now()+Duration::from_secs(2);
+    while state.completed.load(Ordering::Acquire)<=completed {
+        assert!(Instant::now()<deadline,"resumed background observer did not complete a new generation");
+        thread::sleep(Duration::from_millis(1));
+    }
     assert_eq!(state.raw_captures.load(Ordering::Acquire),captures,"status or unchanged observation re-read raw inputs");
 }
 #[cfg(unix)]
@@ -268,4 +274,41 @@ fn configured_output_cache_alias_roles_admit_but_retarget_or_other_links_refuse(
     let same=BuildInputs::capture(&f.runtime.workspace,&settings,"main.tex").unwrap();
     fs::remove_file(&output_alias).unwrap();symlink(&out,&output_alias).unwrap();
     wait_stale(&same,&f.runtime.workspace);
+}
+
+#[test]
+fn shared_dispatch_releases_authoritative_lock_before_retired_observer_join() {
+    for origin in ["user","agent"] {
+        let f=Fixture::new();
+        let shared=Arc::new(std::sync::Mutex::new(Runtime::new(Workspace::open(f.root.join("project")).unwrap())));
+        let observed=Arc::new(AtomicBool::new(false));let weak=Arc::downgrade(&shared);
+        let mut first_state=None;
+        {
+            let mut runtime=shared.lock().unwrap();
+            for index in 0..9 {
+                let(mut inputs,admission)=BuildInputs::prepare(&runtime.workspace,&f.settings(),"main.tex");
+                if index==0 {
+                    let weak=weak.clone();let observed=Arc::clone(&observed);
+                    inputs.retirement_probe=Some(Box::new(move|| {
+                        let shared=weak.upgrade().unwrap();
+                        assert!(shared.try_lock().is_ok(),"retired observer was dropped while Runtime was locked");
+                        observed.store(true,Ordering::Release);
+                    }));
+                }
+                let retired=runtime.remember_build(index.to_string(),inputs,Vec::new()).unwrap();
+                runtime.retired_build_inputs.extend(retired);
+                admission.wait(&AtomicBool::new(false),Duration::from_secs(2)).unwrap();
+                if index==0 {first_state=Some(Arc::clone(runtime.build_inputs["0"].state.as_ref().unwrap()));}
+            }
+            assert_eq!(runtime.build_order.len(),8);assert_eq!(runtime.retired_build_inputs.len(),1);
+            assert_eq!(runtime.build_inputs.len(),8);assert_eq!(runtime.build_revisions.len(),8);
+            assert!(!observed.load(Ordering::Acquire));
+        }
+        // This is the common production dispatch function used by the normal
+        // C ABI and authenticated Session, with their original lock acquisition.
+        let reply=Runtime::dispatch_locked(shared.lock().unwrap(),Request::WorkspaceInfo,origin);
+        assert!(reply.ok);assert!(observed.load(Ordering::Acquire));
+        assert!(first_state.unwrap().finished.load(Ordering::Acquire));
+        assert!(shared.lock().unwrap().retired_build_inputs.is_empty());
+    }
 }

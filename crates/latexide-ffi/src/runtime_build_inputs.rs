@@ -268,6 +268,7 @@ pub(super) struct BuildInputs {
     revisions:BTreeMap<String,u64>,state:Option<Arc<ObserverState>>,worker:Option<JoinHandle<()>>,
     sender:Option<SyncSender<Result<()>>>,stop:Arc<AtomicBool>,
     #[cfg(test)] pub(super) pause_on_bind:bool,
+    #[cfg(test)] retirement_probe:Option<Box<dyn FnOnce()+Send>>,
 }
 fn capture_domain(root:&Path,output:&Path,cache:&Path,main:&str,stop:&AtomicBool,captures:&AtomicU64)->Result<(Exclusions,Snapshot)> {
     if root.canonicalize()?!=root {return Err(refusal());}
@@ -305,7 +306,7 @@ impl BuildInputs {
         let (sender,receiver)=mpsc::sync_channel(1);let stop=Arc::new(AtomicBool::new(false));
         (Self{root:workspace.root().to_owned(),owner:workspace.capture_owner_identity(),output:compiler.output.clone(),
             cache:compiler.cache.clone(),main:main.into(),revisions:workspace.document_infos().into_iter().map(|d|(d.id,d.revision)).collect(),
-            state:None,worker:None,sender:Some(sender),stop:Arc::clone(&stop),#[cfg(test)] pause_on_bind:false},Admission{receiver,stop})
+            state:None,worker:None,sender:Some(sender),stop:Arc::clone(&stop),#[cfg(test)] pause_on_bind:false,#[cfg(test)] retirement_probe:None},Admission{receiver,stop})
     }
     #[cfg(test)]
     pub(super) fn capture(workspace:&Workspace,compiler:&CompilerSettings,main:&str)->Result<Self> {
@@ -369,6 +370,7 @@ fn pause_observer(state:&ObserverState) {
 }
 impl Drop for BuildInputs {
     fn drop(&mut self) {
+        #[cfg(test)] if let Some(probe)=self.retirement_probe.take() {probe();}
         self.stop.store(true,Ordering::Release);
         if let Some(worker)=self.worker.take() {worker.thread().unpark();let _=worker.join();}
     }
