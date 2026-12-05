@@ -431,7 +431,7 @@ impl Runtime {
                     output_directory: compiler.output.clone(),
                     timeout: compiler.timeout,
                     backend: compiler.backend,
-                },move |cancel,timeout|admission.wait(cancel,timeout),move |usable_pdf| {
+                },move |cancel,deadline|admission.wait(cancel,deadline),move |usable_pdf| {
                     if !usable_pdf {terminal_stop.store(true,std::sync::atomic::Ordering::Release);}
                 })?;
                 let sources=sources.into_iter().map(|document|(document.id,document.revision)).collect();

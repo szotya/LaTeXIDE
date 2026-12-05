@@ -244,19 +244,23 @@ impl ObserverState {
 }
 pub(super) struct Admission {receiver:Receiver<Result<()>>,stop:Arc<AtomicBool>}
 impl Admission {
-    pub(super) fn wait(self,cancel:&AtomicBool,timeout:Duration)->Result<()> {
-        let started=Instant::now();
+    pub(super) fn wait(self,cancel:&AtomicBool,deadline:Instant)->Result<()> {
         loop {
             if cancel.load(Ordering::Acquire) || self.stop.load(Ordering::Acquire) {
                 self.stop.store(true,Ordering::Release);
                 return Err(CoreError::new("build_cancelled","Build input admission cancelled"));
             }
-            if started.elapsed()>=timeout {
+            if Instant::now()>=deadline {
                 self.stop.store(true,Ordering::Release);
                 return Err(CoreError::new("build_input_timeout","Build input admission exceeded the existing deadline"));
             }
-            match self.receiver.recv_timeout(Duration::from_millis(5).min(timeout.saturating_sub(started.elapsed()))) {
-                Ok(result)=>return result,
+            match self.receiver.recv_timeout(Duration::from_millis(5).min(deadline.saturating_duration_since(Instant::now()))) {
+                Ok(result)=>{
+                    // A ready message does not renew an expired/cancelled call
+                    // if this thread was descheduled while waking from recv.
+                    if cancel.load(Ordering::Acquire) || self.stop.load(Ordering::Acquire) || Instant::now()>=deadline {continue;}
+                    return result;
+                },
                 Err(RecvTimeoutError::Disconnected)=>return Err(refusal()),
                 Err(RecvTimeoutError::Timeout)=>{},
             }
@@ -324,7 +328,13 @@ impl RetirementQueue {
 }
 impl Drop for RetirementQueue {
     fn drop(&mut self) {
-        self.state.closing.store(true,Ordering::Release);self.state.wake.notify_all();
+        // The predicate and Condvar wait must use the same mutex. Otherwise
+        // notify can fall between the empty check and actually entering wait.
+        {
+            let _queue=self.state.queue.lock().unwrap_or_else(|e|e.into_inner());
+            self.state.closing.store(true,Ordering::Release);
+        }
+        self.state.wake.notify_all();
         if let Some(worker)=self.worker.take(){let _=worker.join();}
         // A panicked cleanup worker cannot lose ownership of a bounded batch.
         let pending={let mut queue=self.state.queue.lock().unwrap_or_else(|e|e.into_inner());std::mem::take(&mut *queue)};
@@ -384,7 +394,7 @@ impl BuildInputs {
     #[cfg(test)]
     pub(super) fn capture(workspace:&Workspace,compiler:&CompilerSettings,main:&str)->Result<Self> {
         let (mut value,admission)=Self::prepare(workspace,compiler,main);value.bind("fixture")?;
-        admission.wait(&AtomicBool::new(false),Duration::from_secs(2))?;Ok(value)
+        admission.wait(&AtomicBool::new(false),Instant::now()+Duration::from_secs(2))?;Ok(value)
     }
     pub(super) fn terminal_stop_flag(&self)->Arc<AtomicBool> {Arc::clone(&self.stop)}
     fn signal_stop(&self) {

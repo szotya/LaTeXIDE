@@ -1,5 +1,10 @@
 import Foundation
 
+struct CompiledDocumentLoad: Sendable {
+    let generation: UUID
+    let request: CompiledDocumentRequest
+}
+
 extension WorkspaceStore {
     var compiledDocumentCountPresentation: CompiledDocumentCountPresentation {
         var state = compiledDocumentCountState
@@ -11,7 +16,7 @@ extension WorkspaceStore {
     }
 
     func resetCompiledDocument() {
-        compiledDocumentTask?.cancel(); compiledDocumentTask = nil
+        cancelCompiledDocumentLoad()
         compiledDocumentWorkspace = UUID(); compiledDocumentRequest = nil
         compiledDocumentRequestIsStale = false; compiledDocumentLocallyStaleOperation = nil
         compiledDocumentArtifact = nil; compiledDocumentCountState = .noPDF
@@ -19,7 +24,7 @@ extension WorkspaceStore {
     }
 
     func beginCompiledDocumentBuild() {
-        compiledDocumentTask?.cancel(); compiledDocumentTask = nil
+        cancelCompiledDocumentLoad()
         compiledDocumentRequest = nil; compiledDocumentRequestIsStale = false
         compiledDocumentLocallyStaleOperation = nil; compiledDocumentCountState = .building
         pdfIsOld = pdf != nil
@@ -27,7 +32,7 @@ extension WorkspaceStore {
 
     func compiledDocumentObservationFailed() {
         lastPollKey = "" // Let the next successful unchanged poll recover.
-        compiledDocumentTask?.cancel(); compiledDocumentTask = nil; compiledDocumentRequest = nil
+        cancelCompiledDocumentLoad(); compiledDocumentRequest = nil
         compiledDocumentCountState = .unavailable(.observation); pdfIsOld = pdf != nil
     }
 
@@ -48,19 +53,19 @@ extension WorkspaceStore {
         default: compiledDocumentObservationFailed(); return
         }
         guard terminal == .ready else {
-            compiledDocumentTask?.cancel(); compiledDocumentTask = nil; compiledDocumentRequest = nil
+            cancelCompiledDocumentLoad(); compiledDocumentRequest = nil
             compiledDocumentCountState = terminal; pdfIsOld = pdf != nil; return
         }
         guard let root, (try? RuntimeReply.uint64(status["exit_code"])) == 0,
               let stale = try? RuntimeReply.boolean(status["stale"]),
               let path = status["pdf_path"] as? String else {
             compiledDocumentCountState = .noPDF; pdfIsOld = pdf != nil
-            compiledDocumentTask?.cancel(); compiledDocumentTask = nil; compiledDocumentRequest = nil; return
+            cancelCompiledDocumentLoad(); compiledDocumentRequest = nil; return
         }
         let request: CompiledDocumentRequest
         do { request = try CompiledDocumentRequest(workspace: compiledDocumentWorkspace, root: root, operation: operation, path: path) }
         catch {
-            compiledDocumentTask?.cancel(); compiledDocumentTask = nil; compiledDocumentRequest = nil
+            cancelCompiledDocumentLoad(); compiledDocumentRequest = nil
             compiledDocumentCountState = .unavailable(.invalidArtifact); pdfIsOld = pdf != nil; return
         }
         let invalidated = stale || compiledDocumentLocallyStaleOperation == operation
@@ -75,29 +80,65 @@ extension WorkspaceStore {
             pdfIsOld = compiledDocumentRequestIsStale || pdf != nil
             return // In-flight or failed measurement; never rescan on tab changes.
         }
-        compiledDocumentTask?.cancel()
+        cancelCompiledDocumentLoad()
         compiledDocumentRequest = request; compiledDocumentRequestIsStale = invalidated; compiledDocumentCountState = .loading
         pdfIsOld = invalidated || pdf != nil
+        compiledDocumentPendingLoad = CompiledDocumentLoad(generation: compiledDocumentLoadGeneration, request: request)
+        startCompiledDocumentLoaderIfNeeded()
+    }
+
+    /// Cancel the actual detached work. Keep its one waiter until it finishes:
+    /// a blocking read/PDFKit call cannot be preempted, so replacements must wait.
+    func cancelCompiledDocumentLoad() {
+        compiledDocumentLoadGeneration = UUID()
+        compiledDocumentPendingLoad = nil
+        compiledDocumentLoader?.cancel()
+    }
+
+    private func takeCompiledDocumentLoad() -> CompiledDocumentLoad? {
+        defer { compiledDocumentPendingLoad = nil }
+        return compiledDocumentPendingLoad
+    }
+
+    private func startCompiledDocumentLoaderIfNeeded() {
+        guard compiledDocumentTask == nil else { return }
         compiledDocumentTask = Task { [weak self] in
-            let result = await Task.detached(priority: .utility) { () -> Result<CompiledDocumentArtifact, CompiledDocumentCountFailure> in
-                do { return .success(try CompiledDocumentArtifact.load(request)) }
-                catch { return .failure(error as? CompiledDocumentCountFailure ?? .invalidArtifact) }
-            }.value
-            guard !Task.isCancelled, let self,
-                  self.compiledDocumentWorkspace == request.workspace,
-                  self.compiledDocumentRequest == request, self.operation == request.operation else { return }
-            switch result {
-            case .success(let artifact):
-                self.compiledDocumentArtifact = artifact; self.pdf = request.url
-                // A source edit or a later stale observation during extraction
-                // must not be overwritten by the earlier successful completion.
-                let old = self.compiledDocumentRequestIsStale
-                self.pdfIsOld = old
-                self.compiledDocumentCountState = artifact.countFailure.map { .unavailable($0) } ?? (old ? .stale : .ready)
-            case .failure(let reason):
-                self.compiledDocumentCountState = .unavailable(reason); self.pdfIsOld = self.pdf != nil
+            // One active loader and one replaceable latest request. No chains
+            // of waiting tasks, and no strong Store/Runtime across the await.
+            while !Task.isCancelled, let work = self?.takeCompiledDocumentLoad() {
+                let load = self?.compiledDocumentLoadArtifact ?? { try CompiledDocumentArtifact.load($0) }
+                let loader = Task.detached(priority: .utility) { () -> Result<CompiledDocumentArtifact, CompiledDocumentCountFailure> in
+                    do {
+                        try Task.checkCancellation()
+                        let artifact = try load(work.request)
+                        try Task.checkCancellation()
+                        return .success(artifact)
+                    } catch { return .failure(error as? CompiledDocumentCountFailure ?? .invalidArtifact) }
+                }
+                self?.compiledDocumentLoader = loader
+                let result = await withTaskCancellationHandler(operation: { await loader.value }, onCancel: { loader.cancel() })
+                self?.finishCompiledDocumentLoad(work, result: result, cancelled: loader.isCancelled)
             }
-            self.compiledDocumentTask = nil
+            self?.compiledDocumentTask = nil
+        }
+    }
+
+    private func finishCompiledDocumentLoad(_ work: CompiledDocumentLoad,
+        result: Result<CompiledDocumentArtifact, CompiledDocumentCountFailure>, cancelled: Bool) {
+        compiledDocumentLoader = nil
+        let request = work.request
+        guard !cancelled, work.generation == compiledDocumentLoadGeneration,
+              compiledDocumentWorkspace == request.workspace,
+              compiledDocumentRequest == request, operation == request.operation else { return }
+        switch result {
+        case .success(let artifact):
+            compiledDocumentArtifact = artifact; pdf = request.url
+            // Preserve a newer source/history invalidation during extraction.
+            let old = compiledDocumentRequestIsStale
+            pdfIsOld = old
+            compiledDocumentCountState = artifact.countFailure.map { .unavailable($0) } ?? (old ? .stale : .ready)
+        case .failure(let reason):
+            compiledDocumentCountState = .unavailable(reason); pdfIsOld = pdf != nil
         }
     }
 

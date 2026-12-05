@@ -14,6 +14,7 @@ struct CompiledDocumentCharacterCount: Equatable, Sendable {
     static let maximumPages = 2_000
 
     init(pdfData: Data) throws {
+        try Task.checkCancellation()
         guard !pdfData.isEmpty, pdfData.count <= Self.maximumPDFBytes else { throw CompiledDocumentCountFailure.limit }
         guard let document = PDFDocument(data: pdfData), !document.isLocked, document.pageCount > 0 else {
             throw CompiledDocumentCountFailure.invalidPDF
@@ -22,10 +23,13 @@ struct CompiledDocumentCharacterCount: Equatable, Sendable {
     }
 
     fileprivate init(document: PDFDocument) throws {
+        try Task.checkCancellation()
         guard document.pageCount <= Self.maximumPages else { throw CompiledDocumentCountFailure.limit }
         var count = 0, bytes = 0
         for index in 0..<document.pageCount {
+            try Task.checkCancellation()
             guard let text = document.page(at: index)?.string, !text.isEmpty else { throw CompiledDocumentCountFailure.noText }
+            try Task.checkCancellation()
             bytes += text.utf8.count
             guard bytes <= Self.maximumTextBytes else { throw CompiledDocumentCountFailure.limit }
             count += Self.countExtractedText(text)
@@ -110,6 +114,7 @@ struct CompiledDocumentArtifact: Sendable {
     let countFailure: CompiledDocumentCountFailure?
 
     static func load(_ request: CompiledDocumentRequest) throws -> Self {
+        try Task.checkCancellation()
         let fd = Darwin.open(request.physicalPath, O_RDONLY | O_CLOEXEC | O_NOFOLLOW_ANY | O_NONBLOCK)
         guard fd >= 0 else { throw CompiledDocumentCountFailure.invalidArtifact }
         let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
@@ -120,21 +125,28 @@ struct CompiledDocumentArtifact: Sendable {
             throw CompiledDocumentCountFailure.invalidArtifact
         }
         var data = Data()
-        while let chunk = try file.read(upToCount: 65_536), !chunk.isEmpty {
+        while true {
+            try Task.checkCancellation()
+            guard let chunk = try file.read(upToCount: 65_536), !chunk.isEmpty else { break }
+            try Task.checkCancellation()
             data.append(chunk)
             guard data.count <= CompiledDocumentCharacterCount.maximumPDFBytes else { throw CompiledDocumentCountFailure.limit }
         }
+        try Task.checkCancellation()
         guard fstat(fd, &after) == 0, lstat(request.physicalPath, &named) == 0,
               sameFile(before, after), sameFile(after, named), data.count == after.st_size else {
             throw CompiledDocumentCountFailure.changedArtifact
         }
         let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        try Task.checkCancellation()
         guard let document = PDFDocument(data: data), !document.isLocked, document.pageCount > 0 else {
             throw CompiledDocumentCountFailure.invalidPDF
         }
         let count: CompiledDocumentCharacterCount?, failure: CompiledDocumentCountFailure?
         do { count = try CompiledDocumentCharacterCount(document: document); failure = nil }
+        catch is CancellationError { throw CancellationError() }
         catch { count = nil; failure = error as? CompiledDocumentCountFailure ?? .noText }
+        try Task.checkCancellation()
         return Self(identity: Identity(request: request, sha256: digest), data: data, count: count, countFailure: failure)
     }
 

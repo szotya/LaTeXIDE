@@ -69,14 +69,14 @@ impl BuildSupervisor {
     /// It shares the original deadline/cancellation; no new wire authority.
     pub fn start_with_preflight<F>(&mut self, request: BuildRequest, preflight:F) -> Result<String>
     where F:FnOnce(&AtomicBool,Duration)->Result<()>+Send+'static {
-        self.start_with_preflight_and_terminal(request,preflight,|_|{})
+        self.start_with_preflight_and_terminal(request,move|cancel,deadline|preflight(cancel,deadline.saturating_duration_since(Instant::now())),|_|{})
     }
 
     /// The host receives one terminal usable-PDF signal without joining its
     /// observer. This callback must only signal, without blocking or joining.
     /// Admission, setup and execution share this absolute deadline.
     pub fn start_with_preflight_and_terminal<F,T>(&mut self,request:BuildRequest,preflight:F,terminal:T)->Result<String>
-    where F:FnOnce(&AtomicBool,Duration)->Result<()>+Send+'static,T:FnOnce(bool)+Send+'static {
+    where F:FnOnce(&AtomicBool,Instant)->Result<()>+Send+'static,T:FnOnce(bool)+Send+'static {
         let deadline=Instant::now().checked_add(request.timeout)
             .ok_or_else(||CoreError::new("invalid_timeout","Build deadline is not representable"))?;
         if self.latest().is_some_and(|record| !record.state.is_terminal()) {
@@ -112,7 +112,7 @@ impl BuildSupervisor {
             let result=if Instant::now()>=deadline {
                 Err(CoreError::new("build_input_timeout","Build deadline expired before admission"))
             } else {
-                preflight(&cancel,deadline.saturating_duration_since(Instant::now())).and_then(|()| {
+                preflight(&cancel,deadline).and_then(|()| {
                     if cancel.load(Ordering::Acquire) {
                         return Err(CoreError::new("build_cancelled","Build admission cancelled"));
                     }
@@ -297,9 +297,9 @@ mod deadline_review_tests {
             let root=std::env::temp_dir().join(format!("build-deadline-{}-{}",std::process::id(),NEXT.fetch_add(1,Ordering::Relaxed)));
             fs::create_dir(&root).unwrap();fs::create_dir(root.join("cache")).unwrap();let output=root.join("output");fs::create_dir(&output).unwrap();
             fs::write(root.join("main.tex"),"bounded test").unwrap();
-            let compiler=root.join("compiler");fs::write(&compiler,"#!/bin/sh\nprintf started > compiler-started\nout=''\nwhile [ \"$#\" -gt 0 ]; do if [ \"$1\" = '--outdir' ]; then shift; out=\"$1\"; fi; shift; done\n/bin/sleep 1.5\nprintf '%%PDF-1.5\\n' > \"$out/main.pdf\"\n").unwrap();
+            let compiler=root.join("compiler");fs::write(&compiler,"#!/bin/sh\nprintf started > compiler-started\nout=''\nwhile [ \"$#\" -gt 0 ]; do if [ \"$1\" = '--outdir' ]; then shift; out=\"$1\"; fi; shift; done\n/bin/sleep 1.6\nprintf '%%PDF-1.5\\n' > \"$out/main.pdf\"\n").unwrap();
             fs::set_permissions(&compiler,fs::Permissions::from_mode(0o700)).unwrap();
-            let request=BuildRequest{root:root.clone(),main_file:"main.tex".into(),compiler_path:compiler,cache_directory:root.join("cache"),output_directory:output.clone(),timeout:Duration::from_secs(3),backend:Backend::Tectonic};
+            let request=BuildRequest{root:root.clone(),main_file:"main.tex".into(),compiler_path:compiler,cache_directory:root.join("cache"),output_directory:output.clone(),timeout:Duration::from_secs(2),backend:Backend::Tectonic};
             Self{root,request,output}
         }
     }
@@ -312,8 +312,19 @@ mod deadline_review_tests {
     }
     #[test]
     fn child_wait_keeps_the_same_absolute_setup_deadline() {
-        let f=Fixture::new();let deadline=Instant::now()+Duration::from_secs(1);
-        let result=execute_prepared(&f.request,&f.root,&f.root.join("main.tex"),&f.output,&AtomicBool::new(false),deadline,||thread::sleep(Duration::from_millis(200))).unwrap();
-        assert_eq!(result.state,BuildState::TimedOut);assert!(f.root.join("compiler-started").exists());assert!(!f.output.join("main.pdf").exists());
+        // The child's 1.6s finishes after the original 2s budget (including
+        // 0.8s setup), but before a reset 2s child-only budget. Run that reset
+        // countermodel too: both sides must genuinely distinguish the bug.
+        for reset_countermodel in [false,true] {
+            let f=Fixture::new();let setup=Duration::from_millis(800);
+            let deadline=Instant::now()+f.request.timeout+if reset_countermodel {setup} else {Duration::ZERO};
+            let result=execute_prepared(&f.request,&f.root,&f.root.join("main.tex"),&f.output,&AtomicBool::new(false),deadline,||thread::sleep(setup)).unwrap();
+            assert!(f.root.join("compiler-started").exists());
+            if reset_countermodel {
+                assert_eq!(result.state,BuildState::Succeeded);assert!(f.output.join("main.pdf").exists());
+            } else {
+                assert_eq!(result.state,BuildState::TimedOut);assert!(!f.output.join("main.pdf").exists());
+            }
+        }
     }
 }

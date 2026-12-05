@@ -172,6 +172,63 @@ enum CompiledDocumentCountControls {
         }
     }
 
+    final class LoaderProbe: @unchecked Sendable {
+        let release = DispatchSemaphore(value: 0)
+        private let lock = NSLock()
+        private var starts: [String] = [], active = 0, maximum = 0, cancelledFirst = false
+        var snapshot: ([String], Int, Bool) {
+            lock.lock(); defer { lock.unlock() }; return (starts, maximum, cancelledFirst)
+        }
+        func load(_ request: CompiledDocumentRequest) throws -> CompiledDocumentArtifact {
+            lock.lock(); starts.append(request.operation); active += 1; maximum = max(maximum, active)
+            let first = starts.count == 1; lock.unlock()
+            defer { lock.lock(); active -= 1; lock.unlock() }
+            if first {
+                guard release.wait(timeout: .now() + 2) == .success else { throw Failure(description: "Owned loader gate timed out") }
+                lock.lock(); cancelledFirst = Task.isCancelled; lock.unlock()
+            }
+            try Task.checkCancellation()
+            return try CompiledDocumentArtifact.load(request)
+        }
+    }
+
+    @MainActor static func testLoaderCancellationBoundsReplacementWork() async throws {
+        try await withStore { store, root in
+            let probe = LoaderProbe()
+            defer { probe.release.signal() }
+            store.compiledDocumentLoadArtifact = { try probe.load($0) }
+            try prepare(store, root, "abandoned", fixturePDF)
+            store.receiveCompiledDocumentBuildStatus(status(store, root, "abandoned"))
+            let deadline = Date().addingTimeInterval(1)
+            while probe.snapshot.0.isEmpty && Date() < deadline { try await Task.sleep(nanoseconds: 1_000_000) }
+            try require(probe.snapshot.0 == ["abandoned"], "First retained loader did not start")
+            // Recovery of the same DTO is a new generation too. Supersede it
+            // and another project generation while old synchronous work waits.
+            store.compiledDocumentObservationFailed()
+            store.receiveCompiledDocumentBuildStatus(status(store, root, "abandoned"))
+            store.resetCompiledDocument()
+            try prepare(store, root, "superseded", fixturePDF)
+            store.receiveCompiledDocumentBuildStatus(status(store, root, "superseded"))
+            try prepare(store, root, "latest", pdf(["XYZ"]))
+            store.receiveCompiledDocumentBuildStatus(status(store, root, "latest"))
+            try require(probe.snapshot.0 == ["abandoned"] && store.compiledDocumentPendingLoad?.request.operation == "latest", "Replacement extraction overlapped or latest request was lost")
+            probe.release.signal()
+            await store.compiledDocumentTask?.value
+            let observed = probe.snapshot
+            try require(observed.0 == ["abandoned", "latest"] && observed.1 == 1 && observed.2, "Actual loader was not cancelled or replacements grew without a bound")
+            try require(store.compiledDocumentCountPresentation.count == 3 && store.compiledDocumentArtifact?.identity.request.operation == "latest", "Abandoned loader published into the current generation")
+            let request = try CompiledDocumentRequest(workspace: store.compiledDocumentWorkspace, root: root, operation: "latest", path: store.pdf!.path)
+            let refused = await Task.detached {
+                withUnsafeCurrentTask { $0?.cancel() }
+                do { _ = try CompiledDocumentArtifact.load(request); return false }
+                catch is CancellationError { return true }
+                catch { return false }
+            }.value
+            try require(refused, "Cancelled retained-byte loader ignored cancellation at entry")
+            observeStore("bounded_cancelled_loader", store, root, ["started": observed.0, "maximum_active": observed.1, "cancelled_abandoned": observed.2])
+        }
+    }
+
     static func testInvalidGenerationPath() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("bug273-path-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -410,6 +467,7 @@ final class CompiledDocumentCharacterCountTests: XCTestCase {
     @MainActor func testArtifactReplacement() async throws { try await CompiledDocumentCountControls.testArtifactReplacement() }
     @MainActor func testBuildStatesAndUnavailablePDF() async throws { try await CompiledDocumentCountControls.testBuildStatesAndUnavailablePDF() }
     @MainActor func testLateCompletionAndWorkspaceReset() async throws { try await CompiledDocumentCountControls.testLateCompletionAndWorkspaceReset() }
+    @MainActor func testLoaderCancellationBoundsReplacementWork() async throws { try await CompiledDocumentCountControls.testLoaderCancellationBoundsReplacementWork() }
     func testInvalidGenerationPath() throws { try CompiledDocumentCountControls.testInvalidGenerationPath() }
     @MainActor func testSourceModesAndPreferences() throws { try CompiledDocumentCountControls.testSourceModesAndPreferences() }
     @MainActor func testUnreadableTextAndInvalidPDF() async throws { try await CompiledDocumentCountControls.testUnreadableTextAndInvalidPDF() }

@@ -179,7 +179,7 @@ fn build_retention_follows_admission_fifo_even_when_clock_ids_sort_backwards() {
         let(inputs,admission)=BuildInputs::prepare(&f.runtime.workspace,&f.settings(),"main.tex");
         let reservation=f.runtime.reserve_build_retirement().unwrap();
         drop(f.runtime.remember_build(id.into(),inputs,Vec::new(),reservation).unwrap());
-        admission.wait(&AtomicBool::new(false),Duration::from_secs(2)).unwrap();
+        admission.wait(&AtomicBool::new(false),Instant::now()+Duration::from_secs(2)).unwrap();
     }
     assert_eq!(f.runtime.build_order.iter().map(String::as_str).collect::<Vec<_>>(),ids[2..]);
     assert_eq!(f.runtime.build_inputs.len(),8);assert_eq!(f.runtime.build_revisions.len(),8);
@@ -309,7 +309,7 @@ fn shared_dispatch_releases_authoritative_lock_before_retired_observer_join() {
                     }));
                 }
                 let retired=runtime.remember_build(index.to_string(),inputs,Vec::new(),reservation).unwrap();runtime.retired_build_inputs.extend(retired);
-                admission.wait(&AtomicBool::new(false),Duration::from_secs(2)).unwrap();
+                admission.wait(&AtomicBool::new(false),Instant::now()+Duration::from_secs(2)).unwrap();
                 if index==0 {first_state=Some(Arc::clone(runtime.build_inputs["0"].state.as_ref().unwrap()));}
             }
             assert_eq!(runtime.build_order.len(),8);assert_eq!(runtime.retired_build_inputs.len(),1);
@@ -363,4 +363,43 @@ fn unsuccessful_compiler_outcomes_stop_the_observer_but_success_keeps_it() {
     }
     let mut f=Fixture::new();let id=f.build();let state=f.runtime.build_inputs[&id].state.as_ref().unwrap();
     assert!(!state.stop.load(Ordering::Acquire));assert!(!state.finished.load(Ordering::Acquire));
+}
+
+
+#[test]
+fn cleanup_shutdown_predicate_is_serialized_with_wait_and_drains_owned_queue() {
+    let queue=RetirementQueue::new();let state=Arc::clone(&queue.state);
+    let guard=state.queue.lock().unwrap();
+    let(started_tx,started_rx)=std::sync::mpsc::channel();let(done_tx,done_rx)=std::sync::mpsc::channel();
+    let closer=thread::spawn(move||{started_tx.send(()).unwrap();drop(queue);done_tx.send(()).unwrap();});
+    started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    let blocked=done_rx.recv_timeout(Duration::from_millis(100)).is_err();
+    let unchanged=!state.closing.load(Ordering::Acquire);drop(guard);
+    let finished=done_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+    if !finished {
+        // Rescue even the old lost-notify counterexample before assertion so
+        // the fixture never abandons its own joinable thread.
+        {let _guard=state.queue.lock().unwrap();state.closing.store(true,Ordering::Release);}
+        state.wake.notify_all();done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    }
+    closer.join().unwrap();assert!(blocked && unchanged && finished);
+    assert!(state.closing.load(Ordering::Acquire));assert!(!state.available.load(Ordering::Acquire));
+    let f=Fixture::new();let queue=RetirementQueue::new();let drained=Arc::new(AtomicU64::new(0));
+    for _ in 0..2 {
+        let mut input=f.capture();let drained=Arc::clone(&drained);
+        input.retirement_probe=Some(Box::new(move||{drained.fetch_add(1,Ordering::AcqRel);}));
+        queue.sender().enqueue(RetiredInputs::new(input,queue.reserve().unwrap()));
+    }
+    drop(queue);assert_eq!(drained.load(Ordering::Acquire),2);
+}
+
+#[test]
+fn expired_absolute_admission_refuses_even_an_already_successful_capture() {
+    let f=Fixture::new();let(mut inputs,admission)=BuildInputs::prepare(&f.runtime.workspace,&f.settings(),"main.tex");
+    inputs.bind("admission-deadline").unwrap();
+    wait_flag(&inputs.state.as_ref().unwrap().ready);
+    // A ready positive result must not renew the caller's expired deadline.
+    let deadline=Instant::now();
+    let error=admission.wait(&AtomicBool::new(false),deadline).err().unwrap();
+    assert_eq!(error.code,"build_input_timeout");assert!(inputs.stop.load(Ordering::Acquire));
 }

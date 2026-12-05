@@ -26,6 +26,11 @@ import Observation
     @ObservationIgnored var compiledDocumentRequestIsStale = false
     @ObservationIgnored var compiledDocumentLocallyStaleOperation: String?
     @ObservationIgnored var compiledDocumentTask: Task<Void, Never>?
+    @ObservationIgnored var compiledDocumentLoader: Task<Result<CompiledDocumentArtifact, CompiledDocumentCountFailure>, Never>?
+    @ObservationIgnored var compiledDocumentLoadGeneration = UUID()
+    @ObservationIgnored var compiledDocumentPendingLoad: CompiledDocumentLoad?
+    // Internal fixture seam; public stores always use the retained-byte loader.
+    @ObservationIgnored var compiledDocumentLoadArtifact: @Sendable (CompiledDocumentRequest) throws -> CompiledDocumentArtifact = { try CompiledDocumentArtifact.load($0) }
     var sessionPath = ""
     var isComposing = false
     var presentedTabs: [EditorTabPresentation] = []
@@ -78,7 +83,7 @@ import Observation
             }
         }
     }
-    deinit { timer?.invalidate() }
+    deinit { timer?.invalidate(); compiledDocumentLoader?.cancel(); compiledDocumentTask?.cancel() }
     var hiddenTabCount: Int { presentedDocuments.filter { doc in !presentedTabs.contains(where: { $0.id == doc.id }) }.count }
     var projectNodes: [ProjectNode] { cachedProjectNodes }
     var errorCount: Int { diagnostics.filter { $0.severity == "error" }.count }
@@ -336,7 +341,7 @@ import Observation
     }
     public func requestTermination() -> Bool {
         guard confirmLeavingWorkspace() else { return false }
-        timer?.invalidate(); timer = nil; self.runtime = nil
+        cancelCompiledDocumentLoad(); timer?.invalidate(); timer = nil; self.runtime = nil
         return true
     }
     private var hasUnsavedChanges: Bool {
