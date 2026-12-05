@@ -43,7 +43,7 @@ enum CompiledDocumentCountControls {
     @MainActor static func testFocusAndRetainedArtifact() async throws {
         try await withStore { store, root in
             try await arrive(store, root, "first", fixturePDF)
-            let identity = store.compiledDocumentArtifact!.identity
+            let identity = try measuredArtifact(store).identity
             var raw: [Int] = []
             for file in ["main.tex", "chapter.tex", "nested.tex", "main.tex"] {
                 store.select(file)
@@ -77,9 +77,9 @@ enum CompiledDocumentCountControls {
     @MainActor static func testArtifactReplacement() async throws {
         try await withStore { store, root in
             try await arrive(store, root, "first", fixturePDF)
-            let first = store.compiledDocumentArtifact!.identity
+            let first = try measuredArtifact(store).identity
             try await arrive(store, root, "second", pdf(["XYZ"]))
-            let second = store.compiledDocumentArtifact!.identity
+            let second = try measuredArtifact(store).identity
             try require(first != second && first.sha256 != second.sha256, "New artifact reused old digest")
             try require(store.compiledDocumentCountPresentation.count == 3 && store.pdf?.deletingLastPathComponent().lastPathComponent == "second", "Preview/operation/count did not change together")
             observeStore("artifact_replacement", store, root, ["old_sha256": first.sha256])
@@ -90,7 +90,7 @@ enum CompiledDocumentCountControls {
         try await withStore { store, root in
             try require(store.compiledDocumentCountPresentation.state == .noPDF && store.compiledDocumentCountPresentation.count == nil, "No-build state fabricated zero")
             try await arrive(store, root, "first", fixturePDF)
-            let identity = store.compiledDocumentArtifact!.identity
+            let identity = try measuredArtifact(store).identity
             store.lastPollKey = "first|succeeded|retained" // Cache-hint fixture, not Runtime authority.
             store.compiledDocumentObservationFailed() // Same hook called by the real poll catch.
             try require(store.lastPollKey.isEmpty && store.compiledDocumentCountPresentation.state == .unavailable(.observation), "Observation failure kept the poll cache key")
@@ -166,7 +166,7 @@ enum CompiledDocumentCountControls {
             let artifact = try CompiledDocumentArtifact.load(request)
             try require(request.url == good.url && artifact.identity.sha256 == fixtureSHA256 && artifact.data == fixturePDF && artifact.count?.excludingWhitespace == 9, "Own project alias changed PDF/count identity")
         }
-        for path in [root.appendingPathComponent("main.pdf").path, root.appendingPathComponent(".latexide/builds/other/main.pdf").path, "main.pdf"] {
+        for path in [root.appendingPathComponent("main.pdf").path, root.appendingPathComponent(".latexide/builds/other/main.pdf").path, "main.pdf", expected.path + "\0ignored"] {
             do { _ = try CompiledDocumentRequest(workspace: UUID(), root: root, operation: "generation", path: path); throw Failure(description: "Arbitrary/stale generation PDF admitted") }
             catch is CompiledDocumentCountFailure { }
         }
@@ -184,7 +184,7 @@ enum CompiledDocumentCountControls {
         try FileManager.default.createSymbolicLink(at: expected, withDestinationURL: root.appendingPathComponent("outside.pdf"))
         do { _ = try CompiledDocumentArtifact.load(good); throw Failure(description: "Symlink PDF admitted") }
         catch is CompiledDocumentCountFailure { }
-        observe("generation_path_refusals", ["positive_sha256": fixtureSHA256, "refused_paths": 3, "symlink_refused": true, "redirected_parent_refused": true])
+        observe("generation_path_refusals", ["positive_sha256": fixtureSHA256, "refused_paths": 4, "symlink_refused": true, "redirected_parent_refused": true])
     }
 
     @MainActor static func testSourceModesAndPreferences() throws {
@@ -222,6 +222,13 @@ enum CompiledDocumentCountControls {
             try require(store.compiledDocumentCountPresentation.count == nil && store.compiledDocumentCountPresentation.state == .unavailable(.invalidPDF) && store.pdfIsOld, "Invalid PDF accepted/count fell back")
             observeStore("unextractable_invalid_pdf", store, root)
         }
+    }
+
+    @MainActor static func measuredArtifact(_ store: WorkspaceStore) throws -> CompiledDocumentArtifact {
+        guard let artifact = store.compiledDocumentArtifact else {
+            throw Failure(description: "Expected measured artifact; state=\(store.compiledDocumentCountState), failure=\(store.failure ?? "none")")
+        }
+        return artifact
     }
 
     static func digest(_ data: Data) -> String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }

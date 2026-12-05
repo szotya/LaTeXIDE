@@ -1554,12 +1554,22 @@ class FFIPartitionEndToEndTests(unittest.TestCase):
             m.validate(p)
 
     def test_core_partition_full_coverage_and_strict_mutants(self):
-        import copy
-        m,original=self.model("core")
+        expected = {
+            "missing": "FFI plan missing/duplicate/unknown/reordered methods",
+            "duplicate": "FFI plan missing/duplicate/unknown/reordered methods",
+            "unknown": "FFI plan missing/duplicate/unknown/reordered methods",
+            "variant": "Unknown/missing FFI partition variant",
+            "source": "FFI envelope source/image/compile/nonce or record count",
+            "parent": "Security direct child/parent identity changed",
+            "timeout": "P01 discovery/parent process did not pass",
+            "duration": "P01 wait bound/type",
+        }
         for fault in ("missing", "duplicate", "unknown", "variant", "parent", "timeout", "duration", "source"):
-            p=copy.deepcopy(original)
+            # deepcopy cannot restore earlier mutations of the retained file.
+            # Each injection starts with a separately admitted producer proof.
+            m,p=self.model("core")
             if fault=="missing":p["normal"][1]["plan"].pop()
-            elif fault=="duplicate":p["normal"][1]["plan"].append(copy.deepcopy(p["normal"][1]["plan"][0]))
+            elif fault=="duplicate":p["normal"][1]["plan"].append(dict(p["normal"][1]["plan"][0]))
             elif fault=="unknown":p["normal"][1]["plan"][0]["methods"][0]="unknown::injected"
             elif fault=="variant":p["normal"][1]["variant"]=m.a.SECURITY_NORMAL_VARIANT
             elif fault=="source":p["normal"][1]["binding"]["source_sha256"]="0"*64
@@ -1569,7 +1579,10 @@ class FFIPartitionEndToEndTests(unittest.TestCase):
                 elif fault=="duration":row["duration_ms"]=10094
                 else:row.update(status="timed_out",exit_code=-9,timed_out=True,duration_ms=10001)
                 self.reseal_child(m,p,path,row)
-            with self.subTest(fault=fault):self.refused(m,p)
+            calls=len(m.calls)
+            with self.subTest(fault=fault),self.assertRaisesRegex(ValueError,expected[fault]):
+                m.validate(p)
+            self.assertEqual(len(m.calls),calls,"refusal must not launch another modeled process")
 
     def test_core_partition_p18_pair_and_fixture_only_namespaces(self):
         m=Model(self);m.enable_p18()

@@ -61,22 +61,36 @@ struct CompiledDocumentRequest: Equatable, Sendable {
     let workspace: UUID
     let operation: String
     let url: URL
+    // Keep the POSIX spelling that was admitted. Foundation standardization
+    // may reintroduce a system alias, which O_NOFOLLOW_ANY must reject.
+    let physicalPath: String
 
     init(workspace: UUID, root: URL, operation: String, path: String) throws {
         guard !operation.isEmpty, operation.utf8.allSatisfy({
             (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 45 || $0 == 95
-        }) else { throw CompiledDocumentCountFailure.invalidArtifact }
-        let url = URL(fileURLWithPath: path).standardizedFileURL
-        let directory = root.resolvingSymlinksInPath().appendingPathComponent(".latexide/builds", isDirectory: true)
-            .appendingPathComponent(operation, isDirectory: true)
-        // Permit an alias in the selected project root, but not a redirected
-        // generation directory or a symlink at the PDF leaf.
-        let parent = url.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
-        let artifact = parent.appendingPathComponent(url.lastPathComponent).standardizedFileURL
-        guard path.hasPrefix("/"), url.pathExtension.lowercased() == "pdf",
-              parent.path == directory.standardizedFileURL.path,
-              artifact.resolvingSymlinksInPath().path == artifact.path else { throw CompiledDocumentCountFailure.invalidArtifact }
-        self.workspace = workspace; self.operation = operation; self.url = artifact
+        }), path.hasPrefix("/"), !path.utf8.contains(0), !root.path.utf8.contains(0) else {
+            throw CompiledDocumentCountFailure.invalidArtifact
+        }
+        let supplied = URL(fileURLWithPath: path).standardizedFileURL
+        guard supplied.pathExtension.lowercased() == "pdf" else { throw CompiledDocumentCountFailure.invalidArtifact }
+        let rootPath = try Self.physicalDirectory(root.path)
+        let expected = (rootPath == "/" ? "" : rootPath) + "/.latexide/builds/" + operation
+        let parent = try Self.physicalDirectory(supplied.deletingLastPathComponent().path)
+        guard parent == expected else { throw CompiledDocumentCountFailure.invalidArtifact }
+        let artifact = parent + "/" + supplied.lastPathComponent
+        var leaf = stat()
+        guard lstat(artifact, &leaf) == 0, leaf.st_mode & S_IFMT != S_IFLNK else {
+            throw CompiledDocumentCountFailure.invalidArtifact
+        }
+        self.workspace = workspace; self.operation = operation
+        self.physicalPath = artifact; self.url = URL(fileURLWithPath: artifact)
+    }
+
+    private static func physicalDirectory(_ path: String) throws -> String {
+        guard let resolved = Darwin.realpath(path, nil) else { throw CompiledDocumentCountFailure.invalidArtifact }
+        defer { Darwin.free(resolved) }
+        guard let result = String(validatingUTF8: resolved) else { throw CompiledDocumentCountFailure.invalidArtifact }
+        return result
     }
 }
 
@@ -93,7 +107,7 @@ struct CompiledDocumentArtifact: Sendable {
     let countFailure: CompiledDocumentCountFailure?
 
     static func load(_ request: CompiledDocumentRequest) throws -> Self {
-        let fd = Darwin.open(request.url.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW_ANY | O_NONBLOCK)
+        let fd = Darwin.open(request.physicalPath, O_RDONLY | O_CLOEXEC | O_NOFOLLOW_ANY | O_NONBLOCK)
         guard fd >= 0 else { throw CompiledDocumentCountFailure.invalidArtifact }
         let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { try? file.close() }
@@ -107,7 +121,7 @@ struct CompiledDocumentArtifact: Sendable {
             data.append(chunk)
             guard data.count <= CompiledDocumentCharacterCount.maximumPDFBytes else { throw CompiledDocumentCountFailure.limit }
         }
-        guard fstat(fd, &after) == 0, lstat(request.url.path, &named) == 0,
+        guard fstat(fd, &after) == 0, lstat(request.physicalPath, &named) == 0,
               sameFile(before, after), sameFile(after, named), data.count == after.st_size else {
             throw CompiledDocumentCountFailure.changedArtifact
         }
