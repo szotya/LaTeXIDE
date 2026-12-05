@@ -101,7 +101,13 @@ fn binary_hidden_added_missing_and_replaced_inputs_are_not_fresh() {
             2=>fs::remove_file(&p).unwrap(),
             3=>{
                 let staged=f.root.join("replacement.bin");fs::write(&staged,[0,255,1,2]).unwrap();
-                replace_fixture_file_atomically(&staged,&p);
+                let state=inputs.state.as_ref().unwrap();
+                // Pause only at the observer's between-walk boundary: no owned
+                // Windows file handle may overlap this fixture's replacement.
+                state.pause.store(true,Ordering::Release);wait_flag(&state.paused);
+                let replaced=replace_fixture_file_atomically(&staged,&p);
+                state.pause.store(false,Ordering::Release);inputs.worker.as_ref().unwrap().thread().unpark();
+                replaced.unwrap();
                 assert_eq!(fs::read(&p).unwrap(),[0,255,1,2]);
             },
             _=>{fs::create_dir(f.root.join("project/new")).unwrap();}
@@ -536,8 +542,8 @@ fn configured_alias_uses_on_disk_name_without_granting_same_target_links() {
 }
 
 
-fn replace_fixture_file_atomically(staged:&Path,destination:&Path) {
-    #[cfg(unix)] fs::rename(staged,destination).unwrap();
+fn replace_fixture_file_atomically(staged:&Path,destination:&Path)->std::io::Result<()> {
+    #[cfg(unix)] {return fs::rename(staged,destination);}
     #[cfg(windows)] {
         use std::os::windows::ffi::OsStrExt;
         #[link(name="kernel32")]
@@ -545,7 +551,10 @@ fn replace_fixture_file_atomically(staged:&Path,destination:&Path) {
         let from:Vec<u16>=staged.as_os_str().encode_wide().chain(Some(0)).collect();
         let to:Vec<u16>=destination.as_os_str().encode_wide().chain(Some(0)).collect();
         // Same-volume owned regular files; REPLACE_EXISTING keeps the pathname present.
-        assert_ne!(unsafe {MoveFileExW(from.as_ptr(),to.as_ptr(),1)},0,"{}",std::io::Error::last_os_error());
+        if unsafe {MoveFileExW(from.as_ptr(),to.as_ptr(),1)}==0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
     }
 }
 

@@ -673,3 +673,13 @@ Actual commands/results: one targeted cargo test -p latexide-ffi --lib --no-run 
 
 This two-Rust-path review delta changes no Swift bytes, public C ABI/wire/header, dependency/lock, timeout, quota, skip, oracle or CI gate. Fresh exact-HEAD full hosted CI, complete independent review/resolved conversations, fresh base, expected-HEAD squash and actual main-CI remain required. Local same-host controlled fixtures are not real TeX, Windows/Linux desktop, live GUI/AX/SEC/release acceptance; sequential custody hashes are not signed, OS-atomic or same-UID immutability guarantees.
 
+
+
+### PR276 Windows atomic-replacement fixture — 2026-12-05
+
+Hosted run47569927246 retained a real Windows failure in binary_hidden_added_missing_and_replaced_inputs_are_not_fresh: MoveFileExW returned zero/AccessDenied5. The three new admission regressions were not the failing Windows branch. This is preserved as a failed current-source cohort, not a Runtime staleness assertion or green full gate.
+
+The replacement fixture now pauses its own metadata observer at the acknowledged between-walk boundary before replacement, so its owned file handles cannot overlap that mutation. The helper returns the exact OS result; the observer is resumed before asserting replacement success and staleness. Replacement remains same-volume atomic with the pathname continuously present, no delete/recreate interval, retry/fallback, share-mode/ACL/OS change or weakened oracle. The dedicated missing-file arm stays separate. This deterministic fixture boundary must still be confirmed on the new Windows hosted run; the old error alone does not establish a kernel-level cause.
+
+Actual targeted validation: one new offline/locked/jobs1 FFI-unit image PASS and exactly one affected named Runtime method PASS locally. The other29 Runtime methods, unchanged normal FFI/Core archive and prior normal C ABI scenario are not replayed; normal reuse is tied to a fresh comparison of all actual normal compiled inputs and retained images, with its original source/HEAD role preserved. New-authority Rust phases27 total, prior26 and original native7 preserved; local Swift0. No production Rust, public ABI/wire/header, dependency, timeout/skip/guard or Runtime behavior changes are in this fixture-only correction. Fresh exact-HEAD full hosted CI, complete review/conversations, fresh base, protected expected-HEAD squash and actual main-CI remain gates. No Windows/Linux desktop, live GUI/AX/TCC/SEC/release acceptance is inferred.
+
