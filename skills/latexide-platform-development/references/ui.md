@@ -104,7 +104,7 @@ Publish only the named code/test/doc delta, with a base/proposed hunk and mode m
 
 ### Compiled-count Runtime and publication contract
 
-Keep chronological commands, cohorts, failures and review dispositions in the [implementation ledger](../../../docs/implementation-progress.md), with the [current handoff](../../../docs/DEVELOPER_HANDOFF.md) as the current acceptance index.
+Keep chronological commands, cohorts, failures and review dispositions in the [implementation ledger](https://github.com/szotya/LaTeXIDE/blob/main/docs/implementation-progress.md), with the [current handoff](https://github.com/szotya/LaTeXIDE/blob/main/docs/DEVELOPER_HANDOFF.md) as the current acceptance index.
 
 - Use one authoritative Runtime. Bind each build operation to workspace owner, revisions, selected canonical main and raw project-local inputs, including unopened/hidden/binary files. Source limits remain10000 entries,64MiB/file,256MiB total and depth64; excluded private and explicitly configured output/cache entries do not consume the source quota. Enumeration has a separate bounded allowance derived only from those declared roles.
 - Admit inputs off-thread before compiler launch. Admission, host registration, setup/spawn and child wait share one absolute build deadline and cancellation flag. Check stop before starting subsequent filesystem work. Synchronous filesystem/PDFKit calls already in progress are not preemptible, and owned close still joins workers; do not claim hard containment or worst-case I/O latency.
