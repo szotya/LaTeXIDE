@@ -351,6 +351,14 @@ pub(super) struct BuildInputs {
     #[cfg(test)] pub(super) pause_on_bind:bool,
     #[cfg(test)] retirement_probe:Option<Box<dyn FnOnce()+Send>>,
 }
+fn declared_route_entries(directory:&Path)->Result<Vec<PathBuf>> {
+    let absolute=std::path::absolute(directory)?;
+    // Enumerate complete named entries, never a partial Windows prefix. A
+    // verbatim drive prefix alone has an implicit root in Rust path parsing.
+    // The volume/destination anchor remains bound by directory_identity.
+    let mut entries:Vec<_>=absolute.ancestors().filter(|path|path.file_name().is_some()).map(Path::to_owned).collect();
+    entries.reverse();Ok(entries)
+}
 fn same_entry(a:&Metadata,ap:&Path,b:&Metadata,bp:&Path)->Result<bool> {
     #[cfg(unix)] {use std::os::unix::fs::MetadataExt;let _=(ap,bp);Ok(a.dev()==b.dev() && a.ino()==b.ino())}
     #[cfg(windows)] {
@@ -387,9 +395,7 @@ fn capture_domain(root:&Path,output:&Path,cache:&Path,main:&str,stop:&AtomicBool
         if root.starts_with(&canonical) {return Err(refusal());}
         let identity=directory_identity(&path_metadata(&canonical)?,&canonical)?;
         let mut links=Vec::new();
-        let absolute=std::path::absolute(directory)?;let mut declared=PathBuf::new();
-        for component in absolute.components() {
-            declared.push(component.as_os_str());if !declared.is_absolute(){continue;}
+        for declared in declared_route_entries(directory)? {
             let metadata=path_metadata(&declared)?;
             if is_link(&metadata) {links.push((declared.clone(),Stamp::of(&metadata)?,fs::read_link(&declared)?));}
         }

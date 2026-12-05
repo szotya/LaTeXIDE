@@ -461,3 +461,21 @@ fn refused_observer_registration_preserves_all_previous_operation_statuses() {
     assert_eq!(f.runtime.build_order.iter().cloned().collect::<Vec<_>>(),old);
     assert_eq!(f.runtime.retirement_queue.pending(),0);
 }
+
+
+#[test]
+fn configured_route_queries_use_complete_named_ancestors() {
+    #[cfg(windows)] {
+        let routes=declared_route_entries(Path::new(r"\\?\C:\owned\output")).unwrap();
+        assert_eq!(routes,vec![PathBuf::from(r"\\?\C:\owned"),PathBuf::from(r"\\?\C:\owned\output")]);
+        let unc=declared_route_entries(Path::new(r"\\?\UNC\server\share\owned\output")).unwrap();
+        assert_eq!(unc,vec![PathBuf::from(r"\\?\UNC\server\share\owned"),PathBuf::from(r"\\?\UNC\server\share\owned\output")]);
+    }
+    #[cfg(unix)] {
+        assert_eq!(declared_route_entries(Path::new("/owned/output")).unwrap(),vec![PathBuf::from("/owned"),PathBuf::from("/owned/output")]);
+    }
+    let f=Fixture::new();let settings=f.settings();fs::create_dir(&settings.output).unwrap();
+    let entries=declared_route_entries(&settings.output).unwrap();assert_eq!(entries.last(),Some(&settings.output));
+    for path in &entries {assert!(path.is_absolute() && path.file_name().is_some());assert!(path_metadata(path).is_ok(),"invalid named query {path:?}");}
+    let capture=BuildInputs::capture(&f.runtime.workspace,&settings,"main.tex").unwrap();assert!(!capture.stale(&f.runtime.workspace,"fixture"));
+}
