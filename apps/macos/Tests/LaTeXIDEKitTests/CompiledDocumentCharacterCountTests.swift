@@ -116,6 +116,17 @@ enum CompiledDocumentCountControls {
 
     @MainActor static func testLateCompletionAndWorkspaceReset() async throws {
         try await withStore { store, root in
+            // Genuine Core composition acknowledgement while the arrival
+            // fixture models a running build; no OS IME or compiler is faked.
+            store.operation = "noop"
+            store.beginCompiledDocumentBuild()
+            let beforeNoOp = store.text, beforeRevision = store.revision
+            try require(store.beginComposition(), "Genuine no-op composition did not begin")
+            try store.edit(range: NSRange(location: 0, length: 0), replacement: "", composition: true)
+            try require(!store.isComposing && store.revision == beforeRevision && store.text == beforeNoOp && !store.dirty, "No-op composition changed source/revision or failed to close")
+            try require(store.compiledDocumentLocallyStaleOperation == nil && !store.compiledDocumentRequestIsStale && store.compiledDocumentCountState == .building, "No-op composition installed a stale build latch")
+            try await arrive(store, root, "noop", fixturePDF)
+            try require(store.compiledDocumentCountPresentation.count == 9 && !store.pdfIsOld, "Later successful no-op build arrival could not become current")
             try prepare(store, root, "first", fixturePDF)
             store.receiveCompiledDocumentBuildStatus(status(store, root, "first"))
             store.markCompiledDocumentStale() // Actual local edit uses this same hook.

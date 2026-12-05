@@ -250,6 +250,7 @@ import Observation
     }
     func edit(range: NSRange, replacement: String, composition: Bool = false) throws {
         guard let runtime, let selection else { return }
+        let previousRevision = revision
         let edit = try SourceEdit.make(text: text, range: range, replacement: replacement)
         let encoded = try JSONSerialization.jsonObject(with: JSONEncoder().encode(edit))
         let info: [String: Any]
@@ -267,7 +268,9 @@ import Observation
         let nextDirty = info["dirty"] as! Bool
         if dirty != nextDirty { dirty = nextDirty }
         if composition { isComposing = false }
-        markCompiledDocumentStale()
+        // A no-op composition commit must still reach Core and close the
+        // transaction, but only a real revision change invalidates this build.
+        if revision != previousRevision { markCompiledDocumentStale() }
         try refreshInfo()
     }
     func beginComposition() -> Bool {
