@@ -10,6 +10,7 @@ impl Fixture {
     fn new()->Self {
         let root=std::env::temp_dir().join(format!("runtime-build-inputs-{}-{}",std::process::id(),NEXT.fetch_add(1,Ordering::Relaxed)));
         fs::create_dir(&root).unwrap();fs::create_dir(root.join("project")).unwrap();
+        let root=root.canonicalize().unwrap(); // same physical spelling as Workspace and supervisor, including system temp aliases
         fs::write(root.join("project/main.tex"),"\\input{chapter}\n").unwrap();
         fs::write(root.join("project/chapter.tex"),b"\xef\xbb\xbfOld\r\n").unwrap();
         fs::write(root.join("project/image.bin"),[0,255,1,2]).unwrap();
@@ -304,9 +305,11 @@ fn shared_dispatch_releases_authoritative_lock_before_retired_observer_join() {
                 if index==0 {
                     let weak=weak.clone();let observed=Arc::clone(&observed);let entered=entered_tx.take().unwrap();let release=release_rx.take().unwrap();
                     inputs.retirement_probe=Some(Box::new(move|| {
-                        assert!(weak.upgrade().unwrap().try_lock().is_ok(),"retired observer held Runtime lock");
-                        observed.store(true,Ordering::Release);entered.send(()).unwrap();
-                        release.recv_timeout(Duration::from_secs(3)).unwrap();
+                        // Report to the explicit test assertion; never panic
+                        // from Drop while an earlier assertion is unwinding.
+                        let unlocked=weak.upgrade().is_some_and(|runtime|runtime.try_lock().is_ok());
+                        observed.store(unlocked,Ordering::Release);let _=entered.send(());
+                        if release.recv_timeout(Duration::from_secs(3)).is_err(){observed.store(false,Ordering::Release);}
                     }));
                 }
                 let retired=runtime.remember_build(index.to_string(),inputs,Vec::new(),reservation).unwrap();runtime.retired_build_inputs.extend(retired);
@@ -322,8 +325,8 @@ fn shared_dispatch_releases_authoritative_lock_before_retired_observer_join() {
         let returned=call_rx.recv_timeout(Duration::from_secs(1)).ok();
         // Release even a failed counterexample before asserting, so its known
         // own threads are joined rather than left behind by the test harness.
-        release_tx.send(()).unwrap();worker.join().unwrap();
-        assert!(entered && returned==Some(true),"request waited for background cleanup");assert!(observed.load(Ordering::Acquire));
+        let released=release_tx.send(()).is_ok();worker.join().unwrap();
+        assert!(released && entered && returned==Some(true),"request waited for background cleanup");assert!(observed.load(Ordering::Acquire));
         let deadline=Instant::now()+Duration::from_secs(2);
         while shared.lock().unwrap().retirement_queue.pending()!=0 {assert!(Instant::now()<deadline);thread::sleep(Duration::from_millis(1));}
         assert!(first_state.unwrap().finished.load(Ordering::Acquire));assert!(shared.lock().unwrap().retired_build_inputs.is_empty());
