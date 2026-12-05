@@ -105,7 +105,7 @@ final class StoreBodyCharacterCountWorkflowTests: XCTestCase {
             try append("!", to: store)
             let bytes = Data(store.text.utf8), revision = store.revision, selection = store.selection
             let dirty = store.dirty, undo = store.canUndo, redo = store.canRedo
-            try storeWorkflowRequire(counts.preferences.characterCountMode == .source, "UI56 source default changed")
+            try storeWorkflowRequire(counts.preferences.characterCountMode == .compiledDocument, "Compiled document default changed")
             try counts.assert(store, rawTotal: 8, rawWithoutWhitespace: 7, bodyCount: 7,
                               step: "visible_source_and_body_primitives", trace: trace)
             counts.preferences.characterCountMode = .latexBody

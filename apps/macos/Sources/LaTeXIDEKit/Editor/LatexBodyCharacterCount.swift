@@ -1,9 +1,9 @@
 import Foundation
 
 enum EditorCharacterCountMode: String, CaseIterable {
-    case source, latexBody
+    case compiledDocument, source, latexBody
     static let preferenceKey = "ide.characterCountMode"
-    static func restored(_ value: String?) -> Self { value.flatMap(Self.init(rawValue:)) ?? .source }
+    static func restored(_ value: String?) -> Self { value.flatMap(Self.init(rawValue:)) ?? .compiledDocument }
 }
 
 /// One view-owned entry across modes. No workspace or preferences are retained.
@@ -51,8 +51,8 @@ struct LatexBodyCharacterCount: Equatable {
         characterCount = parser.status == .complete ? String(decoding: parser.output, as: UTF8.self).reduce(0) { $0 + ($1.isWhitespace ? 0 : 1) } : nil
     }
     var displayText: String {
-        if let characterCount { return "Szövegtörzs: \(characterCount)" }
-        return status == .partial ? "Szövegtörzs: részleges" : "Szövegtörzs: nem támogatott"
+        if let characterCount { return "Forrásbecslés (lexikális): \(characterCount)" }
+        return status == .partial ? "Forrásbecslés: részleges" : "Forrásbecslés: nem támogatott"
     }
     var explanation: String {
         if characterCount != nil {

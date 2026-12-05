@@ -10,6 +10,10 @@
 //! response. Consumers needing those must obtain the atomic Manifest sidecar.
 
 mod digest;
+/// Content-only SHA-256 for a host's already bounded raw input bytes. This does
+/// not authenticate a source, grant a capability or establish filesystem identity.
+pub fn raw_content_fingerprint(bytes: &[u8]) -> String { digest::sha256(bytes) }
+
 pub mod filesystem;
 pub mod native_filesystem;
 mod invalidation;

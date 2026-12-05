@@ -21,8 +21,8 @@ enum LatexBodyCountControls {
     }
     static func testPlainAndCacheKey() throws {
         try count("alma fa", 6, .complete); try count("", 0, .complete)
-        try expect(EditorCharacterCountMode.restored(nil) == .source, "Raw source default changed")
-        try expect(EditorCharacterCountMode.restored("invalid") == .source, "Invalid stored mode fallback changed")
+        try expect(EditorCharacterCountMode.restored(nil) == .compiledDocument, "Compiled document default changed")
+        try expect(EditorCharacterCountMode.restored("invalid") == .compiledDocument, "Invalid stored mode fallback changed")
         try expect(EditorCharacterCountMode.restored("latexBody") == .latexBody, "Body mode failed to restore")
         let cache = CharacterCountResultCache<Int>(); var calls = 0
         func get(_ source: String, _ revision: UInt64, _ mode: EditorCharacterCountMode) -> Int {
@@ -70,7 +70,7 @@ enum LatexBodyCountControls {
     }
     static func testUnknownAndDynamicFailClosed() throws {
         let partial = try count(#"a \unknown{hidden} b"#, nil, .partial)
-        try expect(partial.displayText == "Szövegtörzs: részleges", "Unknown input exposed an exact-looking number")
+        try expect(partial.displayText == "Forrásbecslés: részleges", "Unknown input exposed an exact-looking number")
         try count(#"$\mystery{x}$"#, nil, .partial)
         try count(#"\(x\?\)"#, nil, .partial)
         try count(#"\input{other}"#, nil, .unsupported)
