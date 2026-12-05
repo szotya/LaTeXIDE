@@ -243,6 +243,45 @@ enum CompiledDocumentCountControls {
         }
     }
 
+    final class RetryProbe: @unchecked Sendable {
+        private let lock = NSLock()
+        private var starts = 0
+        let alwaysFail: Bool
+        init(alwaysFail: Bool = false) { self.alwaysFail = alwaysFail }
+        var count: Int { lock.lock(); defer { lock.unlock() }; return starts }
+        func load(_ request: CompiledDocumentRequest) throws -> CompiledDocumentArtifact {
+            lock.lock(); starts += 1; let first = starts == 1; lock.unlock()
+            if alwaysFail { throw CompiledDocumentCountFailure.invalidArtifact }
+            if first {
+                // This own file disappears after admission but before open.
+                let path = URL(fileURLWithPath: request.physicalPath)
+                try FileManager.default.moveItem(at: path, to: path.appendingPathExtension("own-retry-backup"))
+            }
+            return try CompiledDocumentArtifact.load(request)
+        }
+    }
+    @MainActor static func testArtifactLoadRetriesOnceWithFreshAdmission() async throws {
+        try await withStore { store, root in
+            let probe = RetryProbe(); store.compiledDocumentLoadArtifact = { try probe.load($0) }
+            try await arrive(store, root, "retry", fixturePDF)
+            try require(probe.count == 1 && store.compiledDocumentCountPresentation.count == nil && store.compiledDocumentRequest == nil, "Failed load stayed marked pending")
+            store.receiveCompiledDocumentBuildStatus(status(store, root, "retry"))
+            try require(probe.count == 1 && store.compiledDocumentRetryCount == 0, "Unavailable full admission launched or spent a loader retry")
+            let path = root.appendingPathComponent(".latexide/builds/retry/main.pdf")
+            try FileManager.default.moveItem(at: path.appendingPathExtension("own-retry-backup"), to: path)
+            store.receiveCompiledDocumentBuildStatus(status(store, root, "retry")); await store.compiledDocumentTask?.value
+            try require(probe.count == 2 && store.compiledDocumentCountPresentation.count == 9, "Available artifact did not pass fresh admission and one retry")
+            store.receiveCompiledDocumentBuildStatus(status(store, root, "retry"))
+            try require(probe.count == 2, "Successful retained snapshot was reloaded")
+            let failures = RetryProbe(alwaysFail: true); store.compiledDocumentLoadArtifact = { try failures.load($0) }
+            try await arrive(store, root, "bounded-retry", fixturePDF)
+            store.receiveCompiledDocumentBuildStatus(status(store, root, "bounded-retry")); await store.compiledDocumentTask?.value
+            for _ in 0..<4 { store.receiveCompiledDocumentBuildStatus(status(store, root, "bounded-retry")); await store.compiledDocumentTask?.value }
+            try require(failures.count == 2 && store.compiledDocumentCountPresentation.count == nil, "Repeated failure allocated unbounded retries")
+            observeStore("bounded_fresh_artifact_retry", store, root, ["recovery_loads": probe.count, "bounded_failures": failures.count])
+        }
+    }
+
     static func testInvalidGenerationPath() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("bug273-path-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -482,6 +521,7 @@ final class CompiledDocumentCharacterCountTests: XCTestCase {
     @MainActor func testBuildStatesAndUnavailablePDF() async throws { try await CompiledDocumentCountControls.testBuildStatesAndUnavailablePDF() }
     @MainActor func testLateCompletionAndWorkspaceReset() async throws { try await CompiledDocumentCountControls.testLateCompletionAndWorkspaceReset() }
     @MainActor func testLoaderCancellationBoundsReplacementWork() async throws { try await CompiledDocumentCountControls.testLoaderCancellationBoundsReplacementWork() }
+    @MainActor func testArtifactLoadRetriesOnceWithFreshAdmission() async throws { try await CompiledDocumentCountControls.testArtifactLoadRetriesOnceWithFreshAdmission() }
     func testInvalidGenerationPath() throws { try CompiledDocumentCountControls.testInvalidGenerationPath() }
     @MainActor func testSourceModesAndPreferences() throws { try CompiledDocumentCountControls.testSourceModesAndPreferences() }
     @MainActor func testUnreadableTextAndInvalidPDF() async throws { try await CompiledDocumentCountControls.testUnreadableTextAndInvalidPDF() }

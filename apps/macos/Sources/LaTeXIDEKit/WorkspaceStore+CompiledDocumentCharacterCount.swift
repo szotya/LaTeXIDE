@@ -18,6 +18,7 @@ extension WorkspaceStore {
     func resetCompiledDocument() {
         cancelCompiledDocumentLoad()
         compiledDocumentWorkspace = UUID(); compiledDocumentRequest = nil
+        compiledDocumentFailedRequest = nil; compiledDocumentRetryCount = 0
         compiledDocumentRequestIsStale = false; compiledDocumentLocallyStaleOperation = nil
         compiledDocumentArtifact = nil; compiledDocumentCountState = .noPDF
         pdf = nil; pdfIsOld = false
@@ -26,6 +27,7 @@ extension WorkspaceStore {
     func beginCompiledDocumentBuild() {
         cancelCompiledDocumentLoad()
         compiledDocumentRequest = nil; compiledDocumentRequestIsStale = false
+        compiledDocumentFailedRequest = nil; compiledDocumentRetryCount = 0
         compiledDocumentLocallyStaleOperation = nil; compiledDocumentCountState = .building
         pdfIsOld = pdf != nil
     }
@@ -77,12 +79,20 @@ extension WorkspaceStore {
             pdfIsOld = compiledDocumentRequestIsStale || pdf != nil
             return
         }
+        let retrying = compiledDocumentFailedRequest.map {
+            $0.workspace == compiledDocumentWorkspace && $0.operation == operation && $0.admittedPath == path
+        } ?? false
+        // One new loader after a load failure. Unavailable path validation
+        // launches no work and does not spend that one admission opportunity.
+        if retrying && compiledDocumentRetryCount >= 1 { return }
         let request: CompiledDocumentRequest
         do { request = try CompiledDocumentRequest(workspace: compiledDocumentWorkspace, root: root, operation: operation, path: path) }
         catch {
             cancelCompiledDocumentLoad(); compiledDocumentRequest = nil
             compiledDocumentCountState = .unavailable(.invalidArtifact); pdfIsOld = pdf != nil; return
         }
+        if retrying { compiledDocumentRetryCount += 1 }
+        else { compiledDocumentFailedRequest = nil; compiledDocumentRetryCount = 0 }
         cancelCompiledDocumentLoad()
         compiledDocumentRequest = request; compiledDocumentRequestIsStale = invalidated; compiledDocumentCountState = .loading
         pdfIsOld = invalidated || pdf != nil
@@ -135,12 +145,14 @@ extension WorkspaceStore {
               compiledDocumentRequest == request, operation == request.operation else { return }
         switch result {
         case .success(let artifact):
+            compiledDocumentFailedRequest = nil; compiledDocumentRetryCount = 0
             compiledDocumentArtifact = artifact; pdf = request.url
             // Preserve a newer source/history invalidation during extraction.
             let old = compiledDocumentRequestIsStale
             pdfIsOld = old
             compiledDocumentCountState = artifact.countFailure.map { .unavailable($0) } ?? (old ? .stale : .ready)
         case .failure(let reason):
+            compiledDocumentFailedRequest = request; compiledDocumentRequest = nil
             compiledDocumentCountState = .unavailable(reason); pdfIsOld = pdf != nil
         }
     }

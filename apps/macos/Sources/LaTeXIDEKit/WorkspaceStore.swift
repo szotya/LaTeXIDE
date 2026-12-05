@@ -23,6 +23,8 @@ import Observation
     var compiledDocumentCountState: CompiledDocumentCountState = .noPDF
     @ObservationIgnored var compiledDocumentWorkspace = UUID()
     @ObservationIgnored var compiledDocumentRequest: CompiledDocumentRequest?
+    @ObservationIgnored var compiledDocumentFailedRequest: CompiledDocumentRequest?
+    @ObservationIgnored var compiledDocumentRetryCount = 0
     @ObservationIgnored var compiledDocumentRequestIsStale = false
     @ObservationIgnored var compiledDocumentLocallyStaleOperation: String?
     @ObservationIgnored var compiledDocumentTask: Task<Void, Never>?

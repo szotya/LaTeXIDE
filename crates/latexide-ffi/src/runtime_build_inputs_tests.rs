@@ -7,13 +7,15 @@ use std::{sync::atomic::{AtomicU64, Ordering}, time::{Duration, Instant}, thread
 static NEXT:AtomicU64=AtomicU64::new(1);
 struct Fixture { root:PathBuf, runtime:Runtime }
 impl Fixture {
-    fn new()->Self {
+    fn new()->Self {Self::with_private_spelling(None)}
+    fn with_private_spelling(private:Option<&str>)->Self {
         let root=std::env::temp_dir().join(format!("runtime-build-inputs-{}-{}",std::process::id(),NEXT.fetch_add(1,Ordering::Relaxed)));
         fs::create_dir(&root).unwrap();fs::create_dir(root.join("project")).unwrap();
         let root=root.canonicalize().unwrap(); // same physical spelling as Workspace and supervisor, including system temp aliases
         fs::write(root.join("project/main.tex"),"\\input{chapter}\n").unwrap();
         fs::write(root.join("project/chapter.tex"),b"\xef\xbb\xbfOld\r\n").unwrap();
         fs::write(root.join("project/image.bin"),[0,255,1,2]).unwrap();
+        if let Some(name)=private {fs::create_dir(root.join("project").join(name)).unwrap();}
         let runtime=Runtime::new(Workspace::open(root.join("project")).unwrap());
         Self {root,runtime}
     }
@@ -402,13 +404,16 @@ fn cleanup_shutdown_predicate_is_serialized_with_wait_and_drains_owned_queue() {
 
 #[test]
 fn expired_absolute_admission_refuses_even_an_already_successful_capture() {
-    let f=Fixture::new();let(mut inputs,admission)=BuildInputs::prepare(&f.runtime.workspace,&f.settings(),"main.tex");
-    inputs.bind("admission-deadline").unwrap();
-    wait_flag(&inputs.state.as_ref().unwrap().ready);
-    // A ready positive result must not renew the caller's expired deadline.
-    let deadline=Instant::now();
-    let error=admission.wait(&AtomicBool::new(false),&f.root.join("project/main.tex"),deadline).err().unwrap();
-    assert_eq!(error.code,"build_input_timeout");assert!(inputs.stop.load(Ordering::Acquire));
+    let f=Fixture::new();let expected=f.root.join("project/main.tex");
+    for expired in [true,false] {
+        let(tx,receiver)=std::sync::mpsc::sync_channel(1);let stop=Arc::new(AtomicBool::new(false));
+        tx.send(Ok(expected.clone())).unwrap();drop(tx);
+        let admission=Admission{receiver,stop:Arc::clone(&stop)};
+        let deadline=if expired {Instant::now()} else {Instant::now()+Duration::from_secs(1)};
+        let result=admission.wait(&AtomicBool::new(false),&expected,deadline);
+        if expired {assert_eq!(result.err().unwrap().code,"build_input_timeout");assert!(stop.load(Ordering::Acquire));}
+        else {assert!(result.is_ok());assert!(!stop.load(Ordering::Acquire));}
+    }
 }
 
 
@@ -478,4 +483,46 @@ fn configured_route_queries_use_complete_named_ancestors() {
     let entries=declared_route_entries(&settings.output).unwrap();assert_eq!(entries.last(),Some(&settings.output));
     for path in &entries {assert!(path.is_absolute() && path.file_name().is_some());assert!(path_metadata(path).is_ok(),"invalid named query {path:?}");}
     let capture=BuildInputs::capture(&f.runtime.workspace,&settings,"main.tex").unwrap();assert!(!capture.stale(&f.runtime.workspace,"fixture"));
+}
+
+
+#[test]
+fn private_directory_exclusion_follows_entry_identity_without_casefolding_sources() {
+    let f=Fixture::with_private_spelling(Some(".LaTeXiDe"));let project=f.root.join("project");
+    let alternate=project.join(".LaTeXiDe");let normal=project.join(".latexide");fs::create_dir_all(&normal).unwrap();
+    let equivalent=same_entry(&path_metadata(&alternate).unwrap(),&alternate,&path_metadata(&normal).unwrap(),&normal).unwrap();
+    let inputs=f.capture();fs::write(alternate.join("private-or-source"),b"new").unwrap();
+    if equivalent {wait_fresh_observation_after_write(&inputs,&f.runtime.workspace,"fixture");assert!(!inputs.stale(&f.runtime.workspace,"fixture"));}
+    else {wait_stale(&inputs,&f.runtime.workspace);}
+}
+
+#[cfg(unix)]
+#[test]
+fn configured_route_entering_below_root_binds_only_its_actual_local_entry() {
+    use std::os::unix::fs::symlink;
+    let f=Fixture::new();let project=f.root.join("project");let sub=project.join("sub");let out=f.root.join("nested-output");
+    fs::create_dir(&sub).unwrap();fs::create_dir(&out).unwrap();let entry=f.root.join("outside-entry");symlink(&sub,&entry).unwrap();symlink(&out,sub.join("out")).unwrap();
+    let mut settings=f.settings();settings.output=entry.join("out");let inputs=BuildInputs::capture(&f.runtime.workspace,&settings,"main.tex").unwrap();
+    fs::write(out.join("generated.pdf"),b"generated").unwrap();wait_fresh_observation_after_write(&inputs,&f.runtime.workspace,"fixture");
+    symlink(&out,sub.join("unrelated")).unwrap();assert!(BuildInputs::capture(&f.runtime.workspace,&settings,"main.tex").is_err());fs::remove_file(sub.join("unrelated")).unwrap();
+    let inputs=BuildInputs::capture(&f.runtime.workspace,&settings,"main.tex").unwrap();let replacement=f.root.join("entry-replacement");symlink(&sub,&replacement).unwrap();fs::rename(replacement,&entry).unwrap();wait_stale(&inputs,&f.runtime.workspace);
+    let inputs=BuildInputs::capture(&f.runtime.workspace,&settings,"main.tex").unwrap();let replacement=f.root.join("out-replacement");symlink(&out,&replacement).unwrap();fs::rename(replacement,sub.join("out")).unwrap();wait_stale(&inputs,&f.runtime.workspace);
+}
+
+#[cfg(unix)]
+#[test]
+fn configured_alias_uses_on_disk_name_without_granting_same_target_links() {
+    use std::os::unix::fs::symlink;
+    let f=Fixture::new();let project=f.root.join("project");let out=f.root.join("case-output");fs::create_dir(&out).unwrap();
+    let actual=project.join("Generated");let supplied=project.join("generated");symlink(&out,&actual).unwrap();
+    let mut settings=f.settings();settings.output=supplied.clone();
+    if path_metadata(&supplied).is_ok() {
+        let inputs=BuildInputs::capture(&f.runtime.workspace,&settings,"main.tex").unwrap();fs::write(out.join("generated.pdf"),b"generated").unwrap();wait_fresh_observation_after_write(&inputs,&f.runtime.workspace,"fixture");
+        symlink(&out,project.join("other-link")).unwrap();assert!(BuildInputs::capture(&f.runtime.workspace,&settings,"main.tex").is_err());fs::remove_file(project.join("other-link")).unwrap();
+        let inputs=BuildInputs::capture(&f.runtime.workspace,&settings,"main.tex").unwrap();let replacement=f.root.join("case-replacement");symlink(&out,&replacement).unwrap();fs::rename(replacement,&actual).unwrap();wait_stale(&inputs,&f.runtime.workspace);
+    } else {
+        assert!(BuildInputs::capture(&f.runtime.workspace,&settings,"main.tex").is_err());
+        settings.output=actual;let inputs=BuildInputs::capture(&f.runtime.workspace,&settings,"main.tex").unwrap();
+        fs::write(supplied.join("ordinary-source"),b"new").unwrap();wait_stale(&inputs,&f.runtime.workspace);
+    }
 }

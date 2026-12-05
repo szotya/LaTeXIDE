@@ -7,7 +7,7 @@ mod process;
 use latexide_core::{CoreError, Result};
 use serde::Serialize;
 use std::{collections::VecDeque, fs::{self, File}, io::{Read, Write}, path::{Component, Path, PathBuf},
-    process::{Command, Stdio}, sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}},
+    process::{Command, Stdio}, sync::{Arc, Mutex, Condvar, atomic::{AtomicBool, AtomicU64, Ordering}},
     thread::{self, JoinHandle}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -52,7 +52,25 @@ pub struct BuildStatus {
 
 #[derive(Default)]
 struct State { records: VecDeque<BuildStatus>, last_success: Option<PathBuf> }
-pub struct BuildSupervisor { shared: Arc<Mutex<State>>, worker: Option<JoinHandle<()>>, cancel: Option<(String, Arc<AtomicBool>)>, pending_registration: Option<String> }
+pub struct BuildSupervisor { shared: Arc<Mutex<State>>, worker: Option<JoinHandle<()>>, cancel: Option<(String, Arc<AtomicBool>)>, pending_registration: Option<(String,Arc<Registration>)> }
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum RegistrationState {Pending,Committed,Aborted}
+struct Registration {state:Mutex<RegistrationState>,changed:Condvar}
+impl Registration {
+    fn wait(&self,cancel:&AtomicBool,deadline:Instant)->Result<()> {
+        let mut state=self.state.lock().map_err(|_|CoreError::new("build_unavailable","Registration state is unavailable"))?;
+        loop {
+            if cancel.load(Ordering::Acquire) || *state==RegistrationState::Aborted {
+                return Err(CoreError::new("build_cancelled","Host registration aborted"));
+            }
+            let remaining=deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero(){return Err(CoreError::new("build_input_timeout","Host registration exceeded the original deadline"));}
+            if *state==RegistrationState::Committed {return Ok(());}
+            state=self.changed.wait_timeout(state,remaining.min(Duration::from_millis(10)))
+                .map_err(|_|CoreError::new("build_unavailable","Registration state is unavailable"))?.0;
+        }
+    }
+}
 impl Default for BuildSupervisor { fn default() -> Self { Self::new() } }
 
 impl BuildSupervisor {
@@ -75,7 +93,9 @@ impl BuildSupervisor {
 
     /// The host receives one terminal successful-output signal without joining its
     /// observer. This callback must only signal, without blocking or joining.
-    /// Admission, setup and execution share this absolute deadline.
+    /// Admission, registration, setup and execution share this absolute deadline.
+    /// The host must finish_registration for the returned ID. Execution waits
+    /// for commit; abort preserves the previous last-successful PDF.
     pub fn start_with_preflight_and_terminal<F,T>(&mut self,request:BuildRequest,preflight:F,terminal:T)->Result<String>
     where F:FnOnce(&AtomicBool,&std::path::Path,Instant)->Result<()>+Send+'static,T:FnOnce(bool)+Send+'static {
         let deadline=Instant::now().checked_add(request.timeout)
@@ -107,7 +127,8 @@ impl BuildSupervisor {
             // This one pending record is not returned to a caller before commit.
             state.records.push_back(record);
         }
-        self.pending_registration=Some(id.clone());
+        let registration=Arc::new(Registration{state:Mutex::new(RegistrationState::Pending),changed:Condvar::new()});
+        self.pending_registration=Some((id.clone(),Arc::clone(&registration)));
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel = Some((id.clone(), Arc::clone(&cancel)));
         let shared = Arc::clone(&self.shared);
@@ -118,7 +139,11 @@ impl BuildSupervisor {
             let result=if Instant::now()>=deadline {
                 Err(CoreError::new("build_input_timeout","Build deadline expired before admission"))
             } else {
-                preflight(&cancel,&source,deadline).and_then(|()| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(||preflight(&cancel,&source,deadline)))
+                    .unwrap_or_else(|_|Err(CoreError::new("build_preflight_panicked","Host admission unwound"))).and_then(|()| {
+                    // Preflight may prepare inputs while the host registers,
+                    // but no compiler/result/last-PDF success precedes commit.
+                    registration.wait(&cancel,deadline)?;
                     if cancel.load(Ordering::Acquire) {
                         return Err(CoreError::new("build_cancelled","Build admission cancelled"));
                     }
@@ -170,15 +195,19 @@ impl BuildSupervisor {
     /// Complete the exact pending host registration. Failure removes only the
     /// unreturned new record; successful admission commits the shared FIFO.
     pub fn finish_registration(&mut self,id:&str,commit:bool)->Result<()> {
-        if self.pending_registration.as_deref()!=Some(id) {
+        if self.pending_registration.as_ref().map(|(active,_)|active.as_str())!=Some(id) {
             return Err(CoreError::new("build_registration_mismatch","No matching pending host registration"));
         }
         if !commit {
             if let Some((active,flag))=&self.cancel {if active==id {flag.store(true,Ordering::Release);}}
         }
+        let registration=Arc::clone(&self.pending_registration.as_ref().expect("checked registration").1);
         let mut state=self.shared.lock().map_err(|_|CoreError::new("build_unavailable","Build state is unavailable"))?;
+        let mut gate=registration.state.lock().map_err(|_|CoreError::new("build_unavailable","Registration state is unavailable"))?;
         if commit {while state.records.len()>8 {state.records.pop_front();}}
         else {state.records.retain(|record|record.id!=id);}
+        *gate=if commit {RegistrationState::Committed} else {RegistrationState::Aborted};
+        drop(state);drop(gate);registration.changed.notify_all();
         self.pending_registration=None;Ok(())
     }
 
@@ -347,5 +376,49 @@ mod deadline_review_tests {
                 assert_eq!(result.state,BuildState::TimedOut);assert!(!f.output.join("main.pdf").exists());
             }
         }
+    }
+
+    fn terminal(supervisor:&BuildSupervisor,id:&str)->BuildStatus {
+        let deadline=Instant::now()+Duration::from_secs(2);
+        loop {let status=supervisor.status(id).unwrap();if status.state.is_terminal(){return status;}assert!(Instant::now()<deadline);thread::sleep(Duration::from_millis(1));}
+    }
+    fn fast_fixture()->Fixture {
+        let fixture=Fixture::new();let script=fs::read_to_string(&fixture.request.compiler_path).unwrap();
+        fs::write(&fixture.request.compiler_path,script.replace("/bin/sleep 1.6",":")).unwrap();fixture
+    }
+    #[test]
+    fn unwinding_preflight_is_terminal_and_does_not_leave_build_busy() {
+        let f=fast_fixture();let mut supervisor=BuildSupervisor::new();let signal=Arc::new(Mutex::new(None));let observed=Arc::clone(&signal);
+        let id=supervisor.start_with_preflight_and_terminal(f.request.clone(),|_,_,_|->Result<()>{panic!("owned expected preflight unwind")},move|success|{*observed.lock().unwrap()=Some(success);}).unwrap();
+        supervisor.finish_registration(&id,true).unwrap();assert_eq!(terminal(&supervisor,&id).state,BuildState::Failed);
+        let deadline=Instant::now()+Duration::from_secs(1);while signal.lock().unwrap().is_none(){assert!(Instant::now()<deadline);thread::sleep(Duration::from_millis(1));}
+        assert_eq!(*signal.lock().unwrap(),Some(false));assert!(!f.root.join("compiler-started").exists());
+        let next=supervisor.start(f.request.clone()).unwrap();assert_ne!(next,id);assert_eq!(terminal(&supervisor,&next).state,BuildState::Succeeded);
+    }
+    #[test]
+    fn pending_registration_cannot_publish_or_replace_success_until_commit() {
+        let a=fast_fixture();let mut supervisor=BuildSupervisor::new();let aid=supervisor.start(a.request.clone()).unwrap();let previous=terminal(&supervisor,&aid).pdf_path.unwrap();
+        assert_eq!(supervisor.last_successful_pdf(),Some(previous.clone()));
+        let b=fast_fixture();let(tx,rx)=std::sync::mpsc::channel();let aborted=Arc::new(Mutex::new(None));let observed=Arc::clone(&aborted);
+        let bid=supervisor.start_with_preflight_and_terminal(b.request.clone(),move|_,_,_|{tx.send(()).unwrap();Ok(())},move|success|{*observed.lock().unwrap()=Some(success);}).unwrap();
+        rx.recv_timeout(Duration::from_secs(1)).unwrap();thread::sleep(Duration::from_millis(30));
+        assert!(!b.root.join("compiler-started").exists());assert_eq!(supervisor.last_successful_pdf(),Some(previous.clone()));
+        supervisor.finish_registration(&bid,false).unwrap();assert!(supervisor.status(&bid).is_none());
+        let deadline=Instant::now()+Duration::from_secs(1);while aborted.lock().unwrap().is_none(){assert!(Instant::now()<deadline);thread::sleep(Duration::from_millis(1));}
+        assert_eq!(*aborted.lock().unwrap(),Some(false));assert_eq!(supervisor.last_successful_pdf(),Some(previous));assert!(!b.root.join("compiler-started").exists());
+        let c=fast_fixture();let(tx,rx)=std::sync::mpsc::channel();let committed=Arc::new(Mutex::new(None));let observed=Arc::clone(&committed);
+        let cid=supervisor.start_with_preflight_and_terminal(c.request.clone(),move|_,_,_|{tx.send(()).unwrap();Ok(())},move|success|{*observed.lock().unwrap()=Some(success);}).unwrap();
+        rx.recv_timeout(Duration::from_secs(1)).unwrap();assert!(!c.root.join("compiler-started").exists());supervisor.finish_registration(&cid,true).unwrap();
+        let result=terminal(&supervisor,&cid);assert_eq!(result.state,BuildState::Succeeded);assert_eq!(supervisor.last_successful_pdf(),result.pdf_path);
+        let deadline=Instant::now()+Duration::from_secs(1);while committed.lock().unwrap().is_none(){assert!(Instant::now()<deadline);thread::sleep(Duration::from_millis(1));}
+        assert_eq!(*committed.lock().unwrap(),Some(true));
+    }
+    #[test]
+    fn pending_registration_uses_the_original_deadline_without_launch() {
+        let mut f=fast_fixture();f.request.timeout=Duration::from_millis(40);let mut supervisor=BuildSupervisor::new();
+        let id=supervisor.start_with_preflight_and_terminal(f.request.clone(),|_,_,_|Ok(()),|_|{}).unwrap();
+        assert_eq!(terminal(&supervisor,&id).state,BuildState::TimedOut);assert!(!f.root.join("compiler-started").exists());
+        supervisor.finish_registration(&id,false).unwrap();assert!(supervisor.status(&id).is_none());
+        let next=supervisor.start(f.request.clone()).unwrap();let _=terminal(&supervisor,&next);
     }
 }
