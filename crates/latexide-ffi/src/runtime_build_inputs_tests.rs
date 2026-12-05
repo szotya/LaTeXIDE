@@ -99,7 +99,11 @@ fn binary_hidden_added_missing_and_replaced_inputs_are_not_fresh() {
             0=>fs::write(&p,[0,255,3,4]).unwrap(),
             1=>fs::write(f.root.join("project/.hidden.tex"),b"new").unwrap(),
             2=>fs::remove_file(&p).unwrap(),
-            3=>{fs::rename(&p,f.root.join("original.bin")).unwrap();fs::write(&p,[0,255,1,2]).unwrap();},
+            3=>{
+                let staged=f.root.join("replacement.bin");fs::write(&staged,[0,255,1,2]).unwrap();
+                replace_fixture_file_atomically(&staged,&p);
+                assert_eq!(fs::read(&p).unwrap(),[0,255,1,2]);
+            },
             _=>{fs::create_dir(f.root.join("project/new")).unwrap();}
         }
         wait_stale(&inputs,&f.runtime.workspace);
@@ -367,7 +371,11 @@ fn unsuccessful_compiler_outcomes_stop_the_observer_but_success_keeps_it() {
         fs::set_permissions(f.root.join("compiler"),fs::Permissions::from_mode(0o700)).unwrap();f.runtime.compiler=Some(f.settings());
         let id=f.call(Request::RequestBuild{main_file:"main.tex".into()})["id"].as_str().unwrap().to_owned();
         let state=Arc::clone(f.runtime.build_inputs[&id].state.as_ref().unwrap());let deadline=Instant::now()+Duration::from_secs(2);
-        loop {let result=f.call(Request::GetOperation{id:id.clone()});if result["state"]=="failed" {break;}assert!(Instant::now()<deadline);thread::sleep(Duration::from_millis(1));}
+        loop {let result=f.call(Request::GetOperation{id:id.clone()});if result["state"]=="failed" {
+            assert_eq!(result["exit_code"],code,"fixture must reach the compiler");
+            assert!(state.ready.load(Ordering::Acquire),"fixture must pass input admission");
+            break;
+        }assert!(Instant::now()<deadline);thread::sleep(Duration::from_millis(1));}
         wait_flag(&state.finished);assert!(state.stop.load(Ordering::Acquire));assert!(f.runtime.build_inputs[&id].stale(&f.runtime.workspace,&id));
     }
     let mut f=Fixture::new();let id=f.build();let state=f.runtime.build_inputs[&id].state.as_ref().unwrap();
@@ -525,4 +533,71 @@ fn configured_alias_uses_on_disk_name_without_granting_same_target_links() {
         settings.output=actual;let inputs=BuildInputs::capture(&f.runtime.workspace,&settings,"main.tex").unwrap();
         fs::write(supplied.join("ordinary-source"),b"new").unwrap();wait_stale(&inputs,&f.runtime.workspace);
     }
+}
+
+
+fn replace_fixture_file_atomically(staged:&Path,destination:&Path) {
+    #[cfg(unix)] fs::rename(staged,destination).unwrap();
+    #[cfg(windows)] {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name="kernel32")]
+        unsafe extern "system" {fn MoveFileExW(from:*const u16,to:*const u16,flags:u32)->i32;}
+        let from:Vec<u16>=staged.as_os_str().encode_wide().chain(Some(0)).collect();
+        let to:Vec<u16>=destination.as_os_str().encode_wide().chain(Some(0)).collect();
+        // Same-volume owned regular files; REPLACE_EXISTING keeps the pathname present.
+        assert_ne!(unsafe {MoveFileExW(from.as_ptr(),to.as_ptr(),1)},0,"{}",std::io::Error::last_os_error());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn external_output_parent_needs_traversal_not_directory_listing() {
+    use std::os::unix::fs::PermissionsExt;
+    let f=Fixture::new();let parent=f.root.join("external-parent");let output=parent.join("output");
+    fs::create_dir_all(&output).unwrap();let mut settings=f.settings();settings.output=output.clone();
+    fs::set_permissions(&parent,fs::Permissions::from_mode(0o300)).unwrap();
+    let listing_refused=fs::read_dir(&parent).is_err();
+    let can_write=fs::write(output.join("own-output-probe"),b"owned").is_ok();
+    let result=BuildInputs::capture(&f.runtime.workspace,&settings,"main.tex");
+    fs::set_permissions(&parent,fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(listing_refused && can_write,"the own fixture must expose traversal without listing");
+    assert!(result.is_ok(),"external parent listing must not be required: {:?}",result.as_ref().err());
+    let inputs=result.unwrap();assert!(!inputs.stale(&f.runtime.workspace,"fixture"));
+    // The accessible project-local exclusion path remains a separate required case.
+    drop(inputs);settings.output=f.root.join("project/generated");fs::create_dir(&settings.output).unwrap();
+    let inputs=BuildInputs::capture(&f.runtime.workspace,&settings,"main.tex").unwrap();
+    fs::write(settings.output.join("new.pdf"),b"generated").unwrap();
+    wait_fresh_observation_after_write(&inputs,&f.runtime.workspace,"fixture");
+}
+
+#[test]
+fn external_volume_root_does_not_require_a_named_entry() {
+    let f=Fixture::new();let root=f.root.join("project");
+    let anchor=f.root.ancestors().last().unwrap();
+    // No directory is created at the anchor: only the existing destination identity is read.
+    let identity=directory_identity(&path_metadata(anchor).unwrap(),anchor).unwrap();
+    assert!(!identity.is_empty() && anchor.parent().is_none());
+    assert!(matches!(configured_local_entry(anchor,&root,&AtomicBool::new(false)),Ok(None)));
+    #[cfg(windows)] {
+        // Parser/role controls only; no I/O to an unowned drive or network share.
+        for anchor in [r"D:\",r"\\?\D:\",r"\\server\share\"] {
+            assert!(matches!(configured_local_entry(Path::new(anchor),&root,&AtomicBool::new(false)),Ok(None)));
+        }
+    }
+}
+
+#[test]
+fn pre_cancelled_admission_starts_no_filesystem_setup() {
+    let f=Fixture::new();let settings=f.settings();
+    let (mut value,admission)=BuildInputs::prepare(&f.runtime.workspace,&settings,"main.tex");
+    value.pause_on_bind=true;value.bind("pre-cancelled").unwrap();
+    let state=Arc::clone(value.state.as_ref().unwrap());wait_flag(&state.paused);
+    value.signal_stop();wait_flag(&state.finished);
+    assert!(admission.receiver.recv_timeout(Duration::from_secs(1)).unwrap().is_err());
+    assert!(!state.ready.load(Ordering::Acquire));assert_eq!(state.raw_captures.load(Ordering::Acquire),0);
+    assert!(!settings.output.exists() && !settings.cache.exists(),"cancelled worker started filesystem setup");
+    drop(value);
+    let stop=AtomicBool::new(true);let captures=AtomicU64::new(0);
+    assert!(capture_domain(f.runtime.workspace.root(),&settings.output,&settings.cache,"main.tex",&stop,&captures).is_err());
+    assert!(!settings.output.exists() && !settings.cache.exists(),"cancelled direct admission started setup");
 }

@@ -15,6 +15,9 @@ const MAX_DEPTH: usize = 64;
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 
+fn check_observation_active(stop:&AtomicBool)->Result<()> {
+    if stop.load(Ordering::Acquire) {Err(refusal())} else {Ok(())}
+}
 fn refusal() -> CoreError {
     CoreError::new("build_inputs_unavailable", "A fordítás bemenetei nem köthetők biztonságosan a projekthez.")
 }
@@ -115,14 +118,15 @@ fn is_link(metadata:&Metadata)->bool {
 }
 impl Exclusions {
     fn contains(&self,path:&Path)->bool {self.paths.iter().any(|p|path.starts_with(p))}
-    fn entry_bindings(&self)->Result<Vec<ExcludedEntry>> {
+    fn entry_bindings(&self,stop:&AtomicBool)->Result<Vec<ExcludedEntry>> {
         let mut entries=self.entries.clone();
         // Resolve current private entries too: adding a file within private
         // storage, or creating it after admission, must not become source input.
         for name in [".git",".latexide"] {
+            check_observation_active(stop)?;
             let path=self.root.join(name);
             match fs::symlink_metadata(&path) {
-                Ok(_)=>entries.push(resolve_entry(&path)?.1),
+                Ok(_)=>entries.push(resolve_entry(&path,stop)?.1),
                 Err(error) if error.kind()==std::io::ErrorKind::NotFound=>{},
                 Err(error)=>return Err(error.into()),
             }
@@ -138,11 +142,13 @@ impl Exclusions {
         }
         Ok(false)
     }
-    fn unchanged(&self)->Result<bool> {
+    fn unchanged(&self,stop:&AtomicBool)->Result<bool> {
         for route in &self.routes {
+            check_observation_active(stop)?;
             if route.declared.canonicalize()?!=route.canonical
                 || directory_identity(&path_metadata(&route.canonical)?,&route.canonical)?!=route.identity {return Ok(false);}
             for(path,stamp,target) in &route.links {
+                check_observation_active(stop)?;
                 let metadata=path_metadata(path)?;
                 if !is_link(&metadata) || Stamp::of(&metadata)?!=*stamp || fs::read_link(path)?!=*target {return Ok(false);}
             }
@@ -151,6 +157,7 @@ impl Exclusions {
     }
 }
 fn read_input(path:&Path, metadata:&Metadata, total:&mut u64,stop:&AtomicBool)->Result<Input> {
+    check_observation_active(stop)?;
     if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len()>MAX_FILE_BYTES {
         return Err(refusal());
     }
@@ -193,8 +200,9 @@ fn read_input(path:&Path, metadata:&Metadata, total:&mut u64,stop:&AtomicBool)->
     })
 }
 fn observe(root:&Path,excluded:&Exclusions,stop:&AtomicBool,captures:&AtomicU64)->Result<Snapshot> {
-    if !excluded.unchanged()? {return Err(refusal());}
-    let bindings=excluded.entry_bindings()?;
+    check_observation_active(stop)?;
+    if !excluded.unchanged(stop)? {return Err(refusal());}
+    let bindings=excluded.entry_bindings(stop)?;
     captures.fetch_add(1,Ordering::Relaxed);
     let mut result=Snapshot{directories:BTreeMap::new(),files:BTreeMap::new()};
     let mut pending=vec![(root.to_owned(),0usize)];let mut entries=0;let mut total=0;
@@ -203,6 +211,7 @@ fn observe(root:&Path,excluded:&Exclusions,stop:&AtomicBool,captures:&AtomicU64)
         if depth>MAX_DEPTH || directory.canonicalize()?!=directory { return Err(refusal()); }
         let before=directory_identity(&path_metadata(&directory)?,&directory)?;
         for entry in fs::read_dir(&directory)? {
+            check_observation_active(stop)?;
             let entry=entry?; entries+=1;
             if entries>MAX_ENTRIES { return Err(refusal()); }
             let path=entry.path();
@@ -216,7 +225,7 @@ fn observe(root:&Path,excluded:&Exclusions,stop:&AtomicBool,captures:&AtomicU64)
         if directory_identity(&path_metadata(&directory)?,&directory)?!=before { return Err(refusal()); }
         result.directories.insert(directory,before);
     }
-    if !excluded.unchanged()? {return Err(refusal());}
+    if !excluded.unchanged(stop)? {return Err(refusal());}
     Ok(result)
 }
 /// Cached raw admission remains valid until a filesystem change signal. This
@@ -224,8 +233,9 @@ fn observe(root:&Path,excluded:&Exclusions,stop:&AtomicBool,captures:&AtomicU64)
 /// unchanged large assets are not repeatedly read or hashed. It is an eventual
 /// local-filesystem observer, not an atomic snapshot or hostile-process watcher.
 fn metadata_unchanged(root:&Path,excluded:&Exclusions,admitted:&Snapshot,stop:&AtomicBool)->Result<bool> {
-    if !excluded.unchanged()? {return Ok(false);}
-    let bindings=excluded.entry_bindings()?;
+    check_observation_active(stop)?;
+    if !excluded.unchanged(stop)? {return Ok(false);}
+    let bindings=excluded.entry_bindings(stop)?;
     let mut pending=vec![(root.to_owned(),0usize)];let mut names=BTreeSet::new();
     let mut directories=BTreeSet::new();let mut entries=0;
     while let Some((directory,depth))=pending.pop() {
@@ -254,7 +264,7 @@ fn metadata_unchanged(root:&Path,excluded:&Exclusions,admitted:&Snapshot,stop:&A
         }
         if directory_identity(&path_metadata(&directory)?,&directory)?!=identity {return Ok(false);}
     }
-    Ok(names.len()==admitted.files.len() && directories.len()==admitted.directories.len() && excluded.unchanged()?)
+    Ok(names.len()==admitted.files.len() && directories.len()==admitted.directories.len() && excluded.unchanged(stop)?)
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
 struct ObservationBinding {operation:String,owner:String}
@@ -397,11 +407,14 @@ fn entry_identity(metadata:&Metadata,path:&Path)->Result<String> {
     }
     #[cfg(not(any(unix,windows)))] {let _=(metadata,path);Err(refusal())}
 }
-fn resolve_entry(path:&Path)->Result<(PathBuf,ExcludedEntry)> {
+fn resolve_entry(path:&Path,stop:&AtomicBool)->Result<(PathBuf,ExcludedEntry)> {
+    check_observation_active(stop)?;
     let parent=path.parent().ok_or_else(refusal)?.canonicalize()?;
     let wanted=path.file_name().ok_or_else(refusal)?;let metadata=path_metadata(path)?;
     let identity=entry_identity(&metadata,path)?;let mut equivalent=None;let mut matches=0;
+    check_observation_active(stop)?;
     for (count,item) in fs::read_dir(&parent)?.enumerate() {
+        check_observation_active(stop)?;
         if count>=MAX_ENTRIES {return Err(refusal());}
         let item=item?;let candidate=item.path();let current=path_metadata(&candidate)?;
         if entry_identity(&current,&candidate)?!=identity {continue;}
@@ -415,15 +428,32 @@ fn resolve_entry(path:&Path)->Result<(PathBuf,ExcludedEntry)> {
     let (candidate,name)=equivalent.ok_or_else(refusal)?;
     Ok((candidate,ExcludedEntry{parent_identity:directory_identity(&path_metadata(&parent)?,&parent)?,name,identity}))
 }
-fn parent_is_within_root(parent:&Path,root:&Path)->Result<bool> {
+fn parent_is_within_root(parent:&Path,root:&Path,stop:&AtomicBool)->Result<bool> {
+    check_observation_active(stop)?;
     if parent.starts_with(root){return Ok(true);}
     let root_identity=directory_identity(&path_metadata(root)?,root)?;
     for (depth,ancestor) in parent.ancestors().enumerate() {
+        check_observation_active(stop)?;
         if ancestor.file_name().is_none(){continue;}
         if depth>MAX_DEPTH {return Err(refusal());}
         if directory_identity(&path_metadata(ancestor)?,ancestor)?==root_identity {return Ok(true);}
     }
     Ok(false)
+}
+fn configured_local_entry(path:&Path,root:&Path,stop:&AtomicBool)->Result<Option<(PathBuf,ExcludedEntry)>> {
+    check_observation_active(stop)?;
+    // The destination identity and declared links are already bound by capture.
+    // A volume/share anchor has no named directory entry to exclude.
+    if path.file_name().is_none() {
+        return if path.has_root() {Ok(None)} else {Err(refusal())};
+    }
+    let parent=path.parent().ok_or_else(refusal)?.canonicalize()?;
+    check_observation_active(stop)?;
+    // External output/cache parents need traversal, never directory listing.
+    // Resolve the on-disk entry only when its parent is inside this project.
+    if !parent_is_within_root(&parent,root,stop)? {return Ok(None);}
+    check_observation_active(stop)?;
+    Ok(Some(resolve_entry(path,stop)?))
 }
 fn same_entry(a:&Metadata,ap:&Path,b:&Metadata,bp:&Path)->Result<bool> {
     #[cfg(unix)] {use std::os::unix::fs::MetadataExt;let _=(ap,bp);Ok(a.dev()==b.dev() && a.ino()==b.ino())}
@@ -436,13 +466,15 @@ fn same_entry(a:&Metadata,ap:&Path,b:&Metadata,bp:&Path)->Result<bool> {
     }
     #[cfg(not(any(unix,windows)))] {let _=(a,ap,b,bp);Err(refusal())}
 }
-fn refuse_excluded_main_route(root:&Path,relative:&Path,excluded:&Exclusions)->Result<()> {
+fn refuse_excluded_main_route(root:&Path,relative:&Path,excluded:&Exclusions,stop:&AtomicBool)->Result<()> {
     let mut route=root.to_owned();
     for component in relative.components() {
+        check_observation_active(stop)?;
         route.push(component.as_os_str());let metadata=path_metadata(&route)?;
         // Compare actual entries, never casefold names. This also covers a
         // differently spelled private/configured alias on equivalent volumes.
         for protected in &excluded.paths {
+            check_observation_active(stop)?;
             match fs::symlink_metadata(protected) {
                 Ok(other) if same_entry(&metadata,&route,&other,protected)?=>return Err(refusal()),
                 Ok(_)=>{},Err(error) if error.kind()==std::io::ErrorKind::NotFound=>{},
@@ -454,23 +486,29 @@ fn refuse_excluded_main_route(root:&Path,relative:&Path,excluded:&Exclusions)->R
     Ok(())
 }
 fn capture_domain(root:&Path,output:&Path,cache:&Path,main:&str,stop:&AtomicBool,captures:&AtomicU64)->Result<(Exclusions,Snapshot,PathBuf)> {
+    check_observation_active(stop)?;
     if root.canonicalize()?!=root {return Err(refusal());}
     let mut excluded=Exclusions{root:root.to_owned(),paths:vec![root.join(".git"),root.join(".latexide")],routes:Vec::new(),entries:Vec::new()};
     for directory in [output,cache] {
-        fs::create_dir_all(directory)?;let canonical=directory.canonicalize()?;
+        check_observation_active(stop)?;
+        fs::create_dir_all(directory)?;
+        check_observation_active(stop)?;
+        let canonical=directory.canonicalize()?;
         if root.starts_with(&canonical) {return Err(refusal());}
+        check_observation_active(stop)?;
         let identity=directory_identity(&path_metadata(&canonical)?,&canonical)?;
         let mut links=Vec::new();
         for declared in declared_route_entries(directory)? {
+            check_observation_active(stop)?;
             let metadata=path_metadata(&declared)?;
-            if is_link(&metadata) {links.push((declared.clone(),Stamp::of(&metadata)?,fs::read_link(&declared)?));}
+            if is_link(&metadata) {check_observation_active(stop)?;links.push((declared.clone(),Stamp::of(&metadata)?,fs::read_link(&declared)?));}
         }
         // A declared route may enter a subdirectory through an outside alias.
         // Bind each actual local entry by parent, on-disk name and node identity.
         for declared in links.iter().map(|(path,_,_)|path).chain(std::iter::once(&canonical)) {
-            let (physical,entry)=resolve_entry(declared)?;
-            if parent_is_within_root(physical.parent().ok_or_else(refusal)?,root)? {
-                excluded.paths.push(physical.clone());excluded.entries.push(entry);
+            check_observation_active(stop)?;
+            if let Some((physical,entry))=configured_local_entry(declared,root,stop)? {
+                excluded.paths.push(physical);excluded.entries.push(entry);
             }
         }
         excluded.paths.push(canonical.clone());
@@ -480,7 +518,8 @@ fn capture_domain(root:&Path,output:&Path,cache:&Path,main:&str,stop:&AtomicBool
     if relative.is_absolute() || relative.components().any(|part|matches!(part,std::path::Component::ParentDir|std::path::Component::Prefix(_)|std::path::Component::RootDir)) {return Err(refusal());}
     let main_route=root.join(relative);
     if excluded.contains(&main_route) {return Err(refusal());}
-    refuse_excluded_main_route(root,relative,&excluded)?;
+    check_observation_active(stop)?;
+    refuse_excluded_main_route(root,relative,&excluded,stop)?;
     let main_path=main_route.canonicalize()?;
     if !main_path.starts_with(root) || excluded.contains(&main_path) {return Err(refusal());}
     let admitted=observe(root,&excluded,stop,captures)?;
@@ -518,7 +557,8 @@ impl BuildInputs {
         let shared=Arc::clone(&state);let binding=state.binding.clone();
         let worker=thread::Builder::new().name("build-input-observer".into()).spawn(move || {
             #[cfg(test)] pause_observer(&shared);
-            let captured=capture_domain(&root,&output,&cache,&main,&shared.stop,&shared.raw_captures);
+            let captured=if shared.stop.load(Ordering::Acquire) {Err(refusal())}
+                else {capture_domain(&root,&output,&cache,&main,&shared.stop,&shared.raw_captures)};
             let (excluded,admitted,main_path)=match captured {
                 Ok(value) if !shared.stop.load(Ordering::Acquire)=>value,
                 result=>{
