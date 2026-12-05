@@ -76,7 +76,11 @@ impl Default for BuildSupervisor { fn default() -> Self { Self::new() } }
 impl BuildSupervisor {
     pub fn new() -> Self { Self { shared: Arc::new(Mutex::new(State::default())), worker: None, cancel: None, pending_registration: None } }
     pub fn status(&self, id: &str) -> Option<BuildStatus> { self.shared.lock().ok()?.records.iter().find(|record| record.id == id).cloned() }
-    pub fn latest(&self) -> Option<BuildStatus> { self.shared.lock().ok()?.records.back().cloned() }
+    pub fn latest(&self) -> Option<BuildStatus> {
+        let pending=self.pending_registration.as_ref().map(|(id,_)|id.as_str());
+        self.shared.lock().ok()?.records.iter().rev()
+            .find(|record|Some(record.id.as_str())!=pending).cloned()
+    }
     pub fn last_successful_pdf(&self) -> Option<PathBuf> { self.shared.lock().ok()?.last_success.clone() }
 
     pub fn start(&mut self, request: BuildRequest) -> Result<String> {
@@ -124,7 +128,7 @@ impl BuildSupervisor {
         {
             let mut state = self.shared.lock().map_err(|_| CoreError::new("build_unavailable", "A fordítás állapota nem érhető el."))?;
             // Keep the previous eight statuses until host registration commits.
-            // This one pending record is not returned to a caller before commit.
+            // latest() hides the pending record; the host may inspect its returned ID.
             state.records.push_back(record);
         }
         let registration=Arc::new(Registration{state:Mutex::new(RegistrationState::Pending),changed:Condvar::new()});

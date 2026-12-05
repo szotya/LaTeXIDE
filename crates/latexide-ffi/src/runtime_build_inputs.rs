@@ -80,11 +80,14 @@ fn windows_identity(file:&File)->Result<WindowsIdentity> {
     Ok(WindowsIdentity {volume:information.volume,index:(u64::from(information.index_high)<<32)|u64::from(information.index_low),
         created:(u64::from(information.created[1])<<32)|u64::from(information.created[0]),change:basic.times[3],attributes:information.attributes})
 }
+#[cfg(windows)]
+fn open_metadata(path:&Path)->Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // FILE_READ_ATTRIBUTES only; keep BACKUP_SEMANTICS and OPEN_REPARSE_POINT.
+    Ok(OpenOptions::new().access_mode(0x0080).custom_flags(0x02200000).open(path)?)
+}
 fn path_metadata(path:&Path)->Result<Metadata> {
-    #[cfg(windows)] {
-        use std::os::windows::fs::OpenOptionsExt;
-        return Ok(OpenOptions::new().read(true).custom_flags(0x02200000).open(path)?.metadata()?);
-    }
+    #[cfg(windows)] {return Ok(open_metadata(path)?.metadata()?);}
     #[cfg(not(windows))] { Ok(fs::symlink_metadata(path)?) }
 }
 fn directory_identity(m:&Metadata,path:&Path)->Result<String> {
@@ -95,9 +98,7 @@ fn directory_identity(m:&Metadata,path:&Path)->Result<String> {
         Ok(format!("{}:{}:{}:{}",m.dev(),m.ino(),m.uid(),m.mode()))
     }
     #[cfg(windows)] {
-        use std::os::windows::fs::MetadataExt;
-        use std::os::windows::fs::OpenOptionsExt;
-        let file=OpenOptions::new().read(true).custom_flags(0x02200000).open(path)?;
+        let file=open_metadata(path)?;
         let identity=windows_identity(&file)?;
         Ok(format!("{}:{}:{}:{}",identity.volume,identity.index,identity.created,identity.attributes))
     }
@@ -108,7 +109,19 @@ struct ExcludedRoute {
 }
 #[derive(Clone)]
 struct ExcludedEntry {parent_identity:String,name:std::ffi::OsString,identity:String}
-struct Exclusions {root:PathBuf,paths:Vec<PathBuf>,routes:Vec<ExcludedRoute>,entries:Vec<ExcludedEntry>}
+struct Exclusions {root:PathBuf,paths:Vec<PathBuf>,routes:Vec<ExcludedRoute>,entries:Vec<ExcludedEntry>,role_budget:usize}
+struct EntryBudget<const SOURCE_LIMIT:usize> {scanned:usize,sources:usize,scan_limit:usize}
+impl<const SOURCE_LIMIT:usize> EntryBudget<SOURCE_LIMIT> {
+    fn new(excluded_roles:usize)->Result<Self> {
+        Ok(Self{scanned:0,sources:0,scan_limit:SOURCE_LIMIT.checked_add(excluded_roles).ok_or_else(refusal)?})
+    }
+    fn scanned_entry(&mut self)->Result<()> {
+        self.scanned=self.scanned.checked_add(1).filter(|n|*n<=self.scan_limit).ok_or_else(refusal)?;Ok(())
+    }
+    fn source_entry(&mut self)->Result<()> {
+        self.sources=self.sources.checked_add(1).filter(|n|*n<=SOURCE_LIMIT).ok_or_else(refusal)?;Ok(())
+    }
+}
 fn is_link(metadata:&Metadata)->bool {
     #[cfg(windows)] {
         use std::os::windows::fs::MetadataExt;
@@ -117,6 +130,7 @@ fn is_link(metadata:&Metadata)->bool {
     #[cfg(not(windows))] {metadata.file_type().is_symlink()}
 }
 impl Exclusions {
+    fn scan_limit(&self)->Result<usize> {MAX_ENTRIES.checked_add(self.role_budget).ok_or_else(refusal)}
     fn contains(&self,path:&Path)->bool {self.paths.iter().any(|p|path.starts_with(p))}
     fn entry_bindings(&self,stop:&AtomicBool)->Result<Vec<ExcludedEntry>> {
         let mut entries=self.entries.clone();
@@ -126,7 +140,7 @@ impl Exclusions {
             check_observation_active(stop)?;
             let path=self.root.join(name);
             match fs::symlink_metadata(&path) {
-                Ok(_)=>entries.push(resolve_entry(&path,stop)?.1),
+                Ok(_)=>entries.push(resolve_entry(&path,stop,self.scan_limit()?)?.1),
                 Err(error) if error.kind()==std::io::ErrorKind::NotFound=>{},
                 Err(error)=>return Err(error.into()),
             }
@@ -200,24 +214,27 @@ fn read_input(path:&Path, metadata:&Metadata, total:&mut u64,stop:&AtomicBool)->
     })
 }
 fn observe(root:&Path,excluded:&Exclusions,stop:&AtomicBool,captures:&AtomicU64)->Result<Snapshot> {
+    observe_with_limit::<MAX_ENTRIES>(root,excluded,stop,captures)
+}
+fn observe_with_limit<const SOURCE_LIMIT:usize>(root:&Path,excluded:&Exclusions,stop:&AtomicBool,captures:&AtomicU64)->Result<Snapshot> {
     check_observation_active(stop)?;
     if !excluded.unchanged(stop)? {return Err(refusal());}
     let bindings=excluded.entry_bindings(stop)?;
     captures.fetch_add(1,Ordering::Relaxed);
     let mut result=Snapshot{directories:BTreeMap::new(),files:BTreeMap::new()};
-    let mut pending=vec![(root.to_owned(),0usize)];let mut entries=0;let mut total=0;
+    let mut pending=vec![(root.to_owned(),0usize)];let mut budget=EntryBudget::<SOURCE_LIMIT>::new(excluded.role_budget)?;let mut total=0;
     while let Some((directory,depth))=pending.pop() {
         if stop.load(Ordering::Acquire) {return Err(refusal());}
         if depth>MAX_DEPTH || directory.canonicalize()?!=directory { return Err(refusal()); }
         let before=directory_identity(&path_metadata(&directory)?,&directory)?;
         for entry in fs::read_dir(&directory)? {
             check_observation_active(stop)?;
-            let entry=entry?; entries+=1;
-            if entries>MAX_ENTRIES { return Err(refusal()); }
+            let entry=entry?;budget.scanned_entry()?;
             let path=entry.path();
             if excluded.contains(&path) { continue; }
             let metadata=path_metadata(&path)?;
             if excluded.matches_entry(&path,&metadata,&bindings)? {continue;}
+            budget.source_entry()?;
             if metadata.file_type().is_symlink() { return Err(refusal()); }
             if metadata.is_dir() { pending.push((path,depth+1)); }
             else { result.files.insert(path.clone(),read_input(&path,&metadata,&mut total,stop)?); }
@@ -233,11 +250,14 @@ fn observe(root:&Path,excluded:&Exclusions,stop:&AtomicBool,captures:&AtomicU64)
 /// unchanged large assets are not repeatedly read or hashed. It is an eventual
 /// local-filesystem observer, not an atomic snapshot or hostile-process watcher.
 fn metadata_unchanged(root:&Path,excluded:&Exclusions,admitted:&Snapshot,stop:&AtomicBool)->Result<bool> {
+    metadata_with_limit::<MAX_ENTRIES>(root,excluded,admitted,stop)
+}
+fn metadata_with_limit<const SOURCE_LIMIT:usize>(root:&Path,excluded:&Exclusions,admitted:&Snapshot,stop:&AtomicBool)->Result<bool> {
     check_observation_active(stop)?;
     if !excluded.unchanged(stop)? {return Ok(false);}
     let bindings=excluded.entry_bindings(stop)?;
     let mut pending=vec![(root.to_owned(),0usize)];let mut names=BTreeSet::new();
-    let mut directories=BTreeSet::new();let mut entries=0;
+    let mut directories=BTreeSet::new();let mut budget=EntryBudget::<SOURCE_LIMIT>::new(excluded.role_budget)?;
     while let Some((directory,depth))=pending.pop() {
         if stop.load(Ordering::Acquire) {return Ok(false);}
         if depth>MAX_DEPTH || directory.canonicalize()?!=directory {return Ok(false);}
@@ -246,18 +266,18 @@ fn metadata_unchanged(root:&Path,excluded:&Exclusions,admitted:&Snapshot,stop:&A
         directories.insert(directory.clone());
         for entry in fs::read_dir(&directory)? {
             if stop.load(Ordering::Acquire) {return Ok(false);}
-            let path=entry?.path();entries+=1;
-            if entries>MAX_ENTRIES {return Err(refusal());}
+            let path=entry?.path();budget.scanned_entry()?;
             if excluded.contains(&path) {continue;}
             let metadata=path_metadata(&path)?;
             if excluded.matches_entry(&path,&metadata,&bindings)? {continue;}
+            budget.source_entry()?;
             if metadata.file_type().is_symlink() {return Ok(false);}
             if metadata.is_dir() {pending.push((path,depth+1));continue;}
             let Some(original)=admitted.files.get(&path) else {return Ok(false)};
             if !metadata.is_file() || original.stamp!=Stamp::of(&metadata)? {return Ok(false);}
             #[cfg(windows)] {
                 use std::os::windows::fs::OpenOptionsExt;
-                let file=OpenOptions::new().read(true).custom_flags(0x00200000).open(&path)?;
+                let file=OpenOptions::new().access_mode(0x0080).custom_flags(0x00200000).open(&path)?;
                 if original.identity!=windows_identity(&file)? {return Ok(false);}
             }
             names.insert(path);
@@ -401,13 +421,13 @@ fn declared_route_entries(directory:&Path)->Result<Vec<PathBuf>> {
 fn entry_identity(metadata:&Metadata,path:&Path)->Result<String> {
     #[cfg(unix)] {use std::os::unix::fs::MetadataExt;let _=path;Ok(format!("{}:{}:{}:{}",metadata.dev(),metadata.ino(),metadata.uid(),metadata.mode()))}
     #[cfg(windows)] {
-        use std::os::windows::fs::OpenOptionsExt;let _=metadata;
-        let file=OpenOptions::new().read(true).custom_flags(0x02200000).open(path)?;let id=windows_identity(&file)?;
+        let _=metadata;
+        let file=open_metadata(path)?;let id=windows_identity(&file)?;
         Ok(format!("{}:{}:{}:{}",id.volume,id.index,id.created,id.attributes))
     }
     #[cfg(not(any(unix,windows)))] {let _=(metadata,path);Err(refusal())}
 }
-fn resolve_entry(path:&Path,stop:&AtomicBool)->Result<(PathBuf,ExcludedEntry)> {
+fn resolve_entry(path:&Path,stop:&AtomicBool,scan_limit:usize)->Result<(PathBuf,ExcludedEntry)> {
     check_observation_active(stop)?;
     let parent=path.parent().ok_or_else(refusal)?.canonicalize()?;
     let wanted=path.file_name().ok_or_else(refusal)?;let metadata=path_metadata(path)?;
@@ -415,7 +435,7 @@ fn resolve_entry(path:&Path,stop:&AtomicBool)->Result<(PathBuf,ExcludedEntry)> {
     check_observation_active(stop)?;
     for (count,item) in fs::read_dir(&parent)?.enumerate() {
         check_observation_active(stop)?;
-        if count>=MAX_ENTRIES {return Err(refusal());}
+        if count>=scan_limit {return Err(refusal());}
         let item=item?;let candidate=item.path();let current=path_metadata(&candidate)?;
         if entry_identity(&current,&candidate)?!=identity {continue;}
         if item.file_name()==wanted {
@@ -440,7 +460,7 @@ fn parent_is_within_root(parent:&Path,root:&Path,stop:&AtomicBool)->Result<bool>
     }
     Ok(false)
 }
-fn configured_local_entry(path:&Path,root:&Path,stop:&AtomicBool)->Result<Option<(PathBuf,ExcludedEntry)>> {
+fn configured_local_entry(path:&Path,root:&Path,stop:&AtomicBool,scan_limit:usize)->Result<Option<(PathBuf,ExcludedEntry)>> {
     check_observation_active(stop)?;
     // The destination identity and declared links are already bound by capture.
     // A volume/share anchor has no named directory entry to exclude.
@@ -453,14 +473,14 @@ fn configured_local_entry(path:&Path,root:&Path,stop:&AtomicBool)->Result<Option
     // Resolve the on-disk entry only when its parent is inside this project.
     if !parent_is_within_root(&parent,root,stop)? {return Ok(None);}
     check_observation_active(stop)?;
-    Ok(Some(resolve_entry(path,stop)?))
+    Ok(Some(resolve_entry(path,stop,scan_limit)?))
 }
 fn same_entry(a:&Metadata,ap:&Path,b:&Metadata,bp:&Path)->Result<bool> {
     #[cfg(unix)] {use std::os::unix::fs::MetadataExt;let _=(ap,bp);Ok(a.dev()==b.dev() && a.ino()==b.ino())}
     #[cfg(windows)] {
-        use std::os::windows::fs::OpenOptionsExt;let _=(a,b);
-        let left=OpenOptions::new().read(true).custom_flags(0x02200000).open(ap)?;
-        let right=OpenOptions::new().read(true).custom_flags(0x02200000).open(bp)?;
+        let _=(a,b);
+        let left=open_metadata(ap)?;
+        let right=open_metadata(bp)?;
         let left=windows_identity(&left)?;let right=windows_identity(&right)?;
         Ok(left.volume==right.volume && left.index==right.index && left.created==right.created)
     }
@@ -488,7 +508,14 @@ fn refuse_excluded_main_route(root:&Path,relative:&Path,excluded:&Exclusions,sto
 fn capture_domain(root:&Path,output:&Path,cache:&Path,main:&str,stop:&AtomicBool,captures:&AtomicU64)->Result<(Exclusions,Snapshot,PathBuf)> {
     check_observation_active(stop)?;
     if root.canonicalize()?!=root {return Err(refusal());}
-    let mut excluded=Exclusions{root:root.to_owned(),paths:vec![root.join(".git"),root.join(".latexide")],routes:Vec::new(),entries:Vec::new()};
+    // Extra enumeration work is bounded by the two caller-configured route
+    // shapes plus the two private roles, never by observed source contents.
+    let mut role_budget=2usize;
+    for directory in [output,cache] {
+        check_observation_active(stop)?;
+        role_budget=role_budget.checked_add(declared_route_entries(directory)?.len()).and_then(|n|n.checked_add(1)).ok_or_else(refusal)?;
+    }
+    let mut excluded=Exclusions{root:root.to_owned(),paths:vec![root.join(".git"),root.join(".latexide")],routes:Vec::new(),entries:Vec::new(),role_budget};
     for directory in [output,cache] {
         check_observation_active(stop)?;
         fs::create_dir_all(directory)?;
@@ -507,7 +534,7 @@ fn capture_domain(root:&Path,output:&Path,cache:&Path,main:&str,stop:&AtomicBool
         // Bind each actual local entry by parent, on-disk name and node identity.
         for declared in links.iter().map(|(path,_,_)|path).chain(std::iter::once(&canonical)) {
             check_observation_active(stop)?;
-            if let Some((physical,entry))=configured_local_entry(declared,root,stop)? {
+            if let Some((physical,entry))=configured_local_entry(declared,root,stop,excluded.scan_limit()?)? {
                 excluded.paths.push(physical);excluded.entries.push(entry);
             }
         }

@@ -586,11 +586,11 @@ fn external_volume_root_does_not_require_a_named_entry() {
     // No directory is created at the anchor: only the existing destination identity is read.
     let identity=directory_identity(&path_metadata(anchor).unwrap(),anchor).unwrap();
     assert!(!identity.is_empty() && anchor.parent().is_none());
-    assert!(matches!(configured_local_entry(anchor,&root,&AtomicBool::new(false)),Ok(None)));
+    assert!(matches!(configured_local_entry(anchor,&root,&AtomicBool::new(false),MAX_ENTRIES),Ok(None)));
     #[cfg(windows)] {
         // Parser/role controls only; no I/O to an unowned drive or network share.
         for anchor in [r"D:\",r"\\?\D:\",r"\\server\share\"] {
-            assert!(matches!(configured_local_entry(Path::new(anchor),&root,&AtomicBool::new(false)),Ok(None)));
+            assert!(matches!(configured_local_entry(Path::new(anchor),&root,&AtomicBool::new(false),MAX_ENTRIES),Ok(None)));
         }
     }
 }
@@ -609,4 +609,110 @@ fn pre_cancelled_admission_starts_no_filesystem_setup() {
     let stop=AtomicBool::new(true);let captures=AtomicU64::new(0);
     assert!(capture_domain(f.runtime.workspace.root(),&settings.output,&settings.cache,"main.tex",&stop,&captures).is_err());
     assert!(!settings.output.exists() && !settings.cache.exists(),"cancelled direct admission started setup");
+}
+
+
+#[test]
+fn source_quota_excludes_private_roles_and_rejects_an_extra_source() {
+    // Exact production policy: 10000 source entries plus authorized excluded
+    // roles fit; the 10001st source and excess enumeration both refuse.
+    let mut exact=EntryBudget::<MAX_ENTRIES>::new(2).unwrap();
+    for _ in 0..10_000 {exact.scanned_entry().unwrap();exact.source_entry().unwrap();}
+    exact.scanned_entry().unwrap();exact.scanned_entry().unwrap();
+    assert!(exact.scanned_entry().is_err());
+    let mut extra_source=EntryBudget::<MAX_ENTRIES>::new(2).unwrap();
+    for _ in 0..10_000 {extra_source.scanned_entry().unwrap();extra_source.source_entry().unwrap();}
+    extra_source.scanned_entry().unwrap();assert!(extra_source.source_entry().is_err());
+    let f=Fixture::new();let settings=f.settings();let stop=AtomicBool::new(false);let captures=AtomicU64::new(0);
+    let (excluded,_,_)=capture_domain(f.runtime.workspace.root(),&settings.output,&settings.cache,"main.tex",&stop,&captures).unwrap();
+    fs::create_dir_all(f.root.join("project/.git")).unwrap();fs::create_dir_all(f.root.join("project/.latexide")).unwrap();
+    // Same production walks at a smaller compile-time boundary, without ten
+    // thousand physical files or a timing-dependent large filesystem test.
+    let admitted=observe_with_limit::<3>(f.runtime.workspace.root(),&excluded,&stop,&captures);
+    assert!(admitted.is_ok(),"excluded entries consumed the source quota: {:?}",admitted.as_ref().err());
+    let admitted=admitted.unwrap();assert_eq!(admitted.files.len(),3);
+    assert!(metadata_with_limit::<3>(f.runtime.workspace.root(),&excluded,&admitted,&stop).unwrap());
+    fs::write(f.root.join("project/fourth"),b"").unwrap();
+    assert!(observe_with_limit::<3>(f.runtime.workspace.root(),&excluded,&stop,&captures).is_err());
+    assert!(!metadata_with_limit::<3>(f.runtime.workspace.root(),&excluded,&admitted,&stop).unwrap_or(false));
+}
+
+#[test]
+fn pending_host_registration_is_hidden_from_normal_supervisor_latest() {
+    use latexide_build::{Backend,BuildRequest,BuildSupervisor};
+    let f=Fixture::new();let compiler=f.root.join("never-launched-compiler");
+    fs::write(&compiler,b"sentinel only: every preflight must refuse before launch").unwrap();
+    let request=BuildRequest{root:f.root.join("project"),main_file:"main.tex".into(),compiler_path:compiler,
+        cache_directory:f.root.join("cache"),output_directory:f.root.join("output"),timeout:Duration::from_secs(2),backend:Backend::Tectonic};
+    let refuse=|_:&AtomicBool,_:&Path,_:Instant|Err(latexide_core::CoreError::new("fixture_preflight","owned refusal before compiler"));
+    let mut supervisor=BuildSupervisor::new();
+    let id=supervisor.start_with_preflight_and_terminal(request.clone(),refuse,|_|{}).unwrap();
+    let hidden=supervisor.latest().is_none();supervisor.finish_registration(&id,false).unwrap();
+    assert!(hidden,"latest exposed a private pending registration");assert!(supervisor.latest().is_none());
+    let committed=supervisor.start_with_preflight(request.clone(),|_,_|Err(latexide_core::CoreError::new("fixture_preflight","owned refusal"))).unwrap();
+    let deadline=Instant::now()+Duration::from_secs(1);
+    while !supervisor.status(&committed).unwrap().state.is_terminal() {assert!(Instant::now()<deadline);thread::sleep(Duration::from_millis(1));}
+    let id=supervisor.start_with_preflight_and_terminal(request.clone(),refuse,|_|{}).unwrap();
+    let before=supervisor.latest().unwrap().id;supervisor.finish_registration(&id,false).unwrap();
+    assert_eq!(before,committed);assert_eq!(supervisor.latest().unwrap().id,committed);
+    let id=supervisor.start_with_preflight_and_terminal(request,refuse,|_|{}).unwrap();
+    supervisor.finish_registration(&id,true).unwrap();assert_eq!(supervisor.latest().unwrap().id,id);
+}
+
+
+#[cfg(windows)]
+#[test]
+fn windows_metadata_admission_needs_attributes_not_directory_listing() {
+    use std::{ffi::c_void,os::windows::ffi::OsStrExt};
+    #[link(name="advapi32")]
+    unsafe extern "system" {
+        fn GetFileSecurityW(path:*const u16,information:u32,descriptor:*mut c_void,length:u32,needed:*mut u32)->i32;
+        fn SetFileSecurityW(path:*const u16,information:u32,descriptor:*const c_void)->i32;
+        fn GetSecurityDescriptorControl(descriptor:*const c_void,control:*mut u16,revision:*mut u32)->i32;
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(text:*const u16,revision:u32,descriptor:*mut *mut c_void,size:*mut u32)->i32;
+    }
+    #[link(name="kernel32")]
+    unsafe extern "system" {fn LocalFree(memory:*mut c_void)->*mut c_void;}
+    struct OwnDacl {path:Vec<u16>,original:Vec<u64>,information:u32,armed:bool}
+    impl OwnDacl {
+        fn restore(&mut self)->bool {
+            self.armed=false;
+            unsafe {SetFileSecurityW(self.path.as_ptr(),self.information,self.original.as_ptr().cast())!=0}
+        }
+    }
+    impl Drop for OwnDacl {
+        fn drop(&mut self) {
+            if self.armed && !self.restore() {eprintln!("own fixture DACL restoration failed: {}",std::io::Error::last_os_error());}
+        }
+    }
+    let f=Fixture::new();let parent=f.root.join("attribute-parent");let output=parent.join("output");
+    fs::create_dir_all(&output).unwrap();
+    let path:Vec<u16>=parent.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut needed=0;
+    unsafe {GetFileSecurityW(path.as_ptr(),4,std::ptr::null_mut(),0,&mut needed);}
+    assert!(needed>0);
+    let mut original=vec![0u64;(needed as usize+7)/8];
+    assert_ne!(unsafe {GetFileSecurityW(path.as_ptr(),4,original.as_mut_ptr().cast(),needed,&mut needed)},0,"{}",std::io::Error::last_os_error());
+    let(mut control,mut revision)=(0u16,0u32);
+    assert_ne!(unsafe {GetSecurityDescriptorControl(original.as_ptr().cast(),&mut control,&mut revision)},0);
+    let information=4|if control&0x1000!=0 {0x80000000} else {0x20000000};
+    let mut guard=OwnDacl{path,original,information,armed:false};
+    // Deny only this directory's listing to Everyone; the existing owner
+    // retains other rights. No child inheritance, token query or global ACL.
+    let text:Vec<u16>=std::ffi::OsStr::new("D:P(D;;0x1;;;WD)(A;;FA;;;OW)").encode_wide().chain(Some(0)).collect();
+    let mut descriptor=std::ptr::null_mut();
+    assert_ne!(unsafe {ConvertStringSecurityDescriptorToSecurityDescriptorW(text.as_ptr(),1,&mut descriptor,std::ptr::null_mut())},0);
+    let applied=unsafe {SetFileSecurityW(guard.path.as_ptr(),4|0x80000000,descriptor)};
+    unsafe {LocalFree(descriptor);}
+    assert_ne!(applied,0,"{}",std::io::Error::last_os_error());guard.armed=true;
+    let listing_refused=match fs::read_dir(&parent) {Err(_)=>true,Ok(mut entries)=>matches!(entries.next(),Some(Err(_)))};
+    let can_write=fs::write(output.join("own-output-probe"),b"owned").is_ok();
+    let attributes=path_metadata(&parent).and_then(|m|directory_identity(&m,&parent));
+    let mut settings=f.settings();settings.output=output;
+    let admitted=BuildInputs::capture(&f.runtime.workspace,&settings,"main.tex");
+    assert!(guard.restore(),"own fixture DACL restoration failed: {}",std::io::Error::last_os_error());
+    assert!(listing_refused && can_write,"the own fixture must deny listing while preserving traversal/write");
+    assert!(attributes.is_ok(),"metadata-only access unexpectedly required listing: {attributes:?}");
+    assert!(admitted.is_ok(),"configured external ancestor refused: {:?}",admitted.as_ref().err());
+    assert!(!admitted.unwrap().stale(&f.runtime.workspace,"fixture"));
 }
