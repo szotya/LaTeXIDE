@@ -30,6 +30,9 @@ pub(crate) mod command_observation;
 #[path = "runtime_history_command.rs"]
 pub(crate) mod history_command;
 
+#[path = "runtime_build_inputs.rs"]
+mod build_inputs;
+
 struct CompilerSettings {
     path: PathBuf,
     cache: PathBuf,
@@ -43,6 +46,7 @@ pub struct Runtime {
     compiler: Option<CompilerSettings>,
     supervisor: BuildSupervisor,
     build_revisions: BTreeMap<String, Vec<(String, u64)>>,
+    build_inputs: BTreeMap<String, build_inputs::BuildInputs>,
     composition: Option<String>,
 }
 
@@ -68,6 +72,7 @@ impl Runtime {
             compiler: None,
             supervisor: BuildSupervisor::new(),
             build_revisions: BTreeMap::new(),
+            build_inputs: BTreeMap::new(),
             composition: None,
         }
     }
@@ -78,7 +83,8 @@ impl Runtime {
         })?;
         let current = self.workspace.document_infos();
         let sources = self.build_revisions.get(id);
-        let stale = current.iter().any(|document| document.dirty)
+        let stale = self.build_inputs.get(id).is_none_or(|inputs| inputs.stale(&self.workspace))
+            || current.iter().any(|document| document.dirty)
             || sources.is_some_and(|sources| {
                 sources.iter().any(|(id, revision)| {
                     !current
@@ -371,6 +377,10 @@ impl Runtime {
                 let compiler = self.compiler.as_ref().ok_or_else(|| {
                     CoreError::new("compiler_not_configured", "Nincs beállított fordító.")
                 })?;
+                // Bind a conservative superset of every project-local compiler
+                // input, including unopened chapters and binary assets. A later
+                // MCP Save must not requalify an older completed PDF.
+                let inputs = build_inputs::BuildInputs::capture(&self.workspace, compiler, &main_file)?;
                 let id = self.supervisor.start(BuildRequest {
                     root: self.workspace.root().to_owned(),
                     main_file,
@@ -380,6 +390,7 @@ impl Runtime {
                     timeout: compiler.timeout,
                     backend: compiler.backend,
                 })?;
+                self.build_inputs.insert(id.clone(), inputs);
                 self.build_revisions.insert(
                     id.clone(),
                     sources
@@ -388,7 +399,9 @@ impl Runtime {
                         .collect(),
                 );
                 while self.build_revisions.len() > 8 {
-                    self.build_revisions.pop_first();
+                    if let Some((id, _)) = self.build_revisions.pop_first() {
+                        self.build_inputs.remove(&id);
+                    }
                 }
                 Ok(json!({"id":id}))
             }

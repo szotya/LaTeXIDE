@@ -245,7 +245,8 @@ fn confirm_disk(_: &Path, _: (u64, u64), _: usize, _: &str) -> Option<(u64, u64)
 
 impl Workspace {
     // Stable for this owner, unlike a capture ID which includes its epoch.
-    pub(crate) fn capture_owner_identity(&self) -> String { self.capture.owner_id() }
+    /// Opaque observation identity, not an edit capability or wire authority.
+    pub fn capture_owner_identity(&self) -> String { self.capture.owner_id() }
 
     // Preparation does not validate/mutate Save or change its original error
     // ordering. Only the complete existing Save Ok path may confirm this target.
