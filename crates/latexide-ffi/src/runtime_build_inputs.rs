@@ -22,7 +22,7 @@ struct Stamp {
     size: u64,
     modified: SystemTime,
     #[cfg(unix)] identity: (u64, u64, u32, u32, i64, i64),
-    #[cfg(windows)] identity: (Option<u32>, Option<u64>, u32, u64),
+    #[cfg(windows)] identity: (u32, u64, u64),
 }
 impl Stamp {
     fn of(m: &Metadata) -> Result<Self> {
@@ -30,17 +30,51 @@ impl Stamp {
         #[cfg(windows)] use std::os::windows::fs::MetadataExt;
         Ok(Self { size:m.len(), modified:m.modified()?,
             #[cfg(unix)] identity:(m.dev(),m.ino(),m.mode(),m.uid(),m.ctime(),m.ctime_nsec()),
-            #[cfg(windows)] identity:(m.volume_serial_number(),m.file_index(),m.file_attributes(),m.creation_time()),
+            #[cfg(windows)] identity:(m.file_attributes(),m.creation_time(),m.last_write_time()),
         })
     }
 }
 #[derive(Debug, PartialEq, Eq)]
-struct Input { stamp:Stamp, sha256:String }
+struct Input {
+    stamp:Stamp, sha256:String,
+    #[cfg(windows)] identity:WindowsIdentity,
+}
 #[derive(Debug, PartialEq, Eq)]
 struct Snapshot {
     // Directory identity only: ignored output creation must not invalidate sources.
     directories:BTreeMap<PathBuf, String>,
     files:BTreeMap<PathBuf, Input>,
+}
+// These are stable Windows ABI calls, deliberately scoped to an own opened
+// file/directory handle. A failed identity/change query refuses observation.
+#[cfg(windows)]
+#[derive(Debug,PartialEq,Eq)]
+struct WindowsIdentity {volume:u32,index:u64,created:u64,change:i64,attributes:u32}
+#[cfg(windows)]
+fn windows_identity(file:&File)->Result<WindowsIdentity> {
+    use std::{ffi::c_void,os::windows::io::AsRawHandle};
+    #[repr(C)]
+    #[derive(Default)]
+    struct Information {
+        attributes:u32,created:[u32;2],accessed:[u32;2],written:[u32;2],
+        volume:u32,size_high:u32,size_low:u32,links:u32,index_high:u32,index_low:u32,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct Basic {times:[i64;4],attributes:u32}
+    #[link(name="kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandle(handle:*mut c_void,information:*mut Information)->i32;
+        fn GetFileInformationByHandleEx(handle:*mut c_void,class:i32,information:*mut c_void,size:u32)->i32;
+    }
+    let mut information=Information::default();let mut basic=Basic::default();
+    // Both output structs have their documented repr(C) layout and remain live
+    // throughout the synchronous calls; file owns the non-null handle.
+    if unsafe {GetFileInformationByHandle(file.as_raw_handle(),&mut information)}==0
+        || unsafe {GetFileInformationByHandleEx(file.as_raw_handle(),0,(&mut basic as *mut Basic).cast(),std::mem::size_of::<Basic>() as u32)}==0
+    {return Err(std::io::Error::last_os_error().into());}
+    Ok(WindowsIdentity {volume:information.volume,index:(u64::from(information.index_high)<<32)|u64::from(information.index_low),
+        created:(u64::from(information.created[1])<<32)|u64::from(information.created[0]),change:basic.times[3],attributes:information.attributes})
 }
 fn path_metadata(path:&Path)->Result<Metadata> {
     #[cfg(windows)] {
@@ -49,15 +83,19 @@ fn path_metadata(path:&Path)->Result<Metadata> {
     }
     #[cfg(not(windows))] { Ok(fs::symlink_metadata(path)?) }
 }
-fn directory_identity(m:&Metadata)->Result<String> {
+fn directory_identity(m:&Metadata,path:&Path)->Result<String> {
     if !m.is_dir() || m.file_type().is_symlink() { return Err(refusal()); }
     #[cfg(unix)] {
         use std::os::unix::fs::MetadataExt;
+        let _=path;
         Ok(format!("{}:{}:{}:{}",m.dev(),m.ino(),m.uid(),m.mode()))
     }
     #[cfg(windows)] {
         use std::os::windows::fs::MetadataExt;
-        Ok(format!("{:?}:{:?}:{}",m.volume_serial_number(),m.file_index(),m.file_attributes()))
+        use std::os::windows::fs::OpenOptionsExt;
+        let file=OpenOptions::new().read(true).custom_flags(0x02200000).open(path)?;
+        let identity=windows_identity(&file)?;
+        Ok(format!("{}:{}:{}:{}",identity.volume,identity.index,identity.created,identity.attributes))
     }
     #[cfg(not(any(unix,windows)))] { let _=m; Err(refusal()) }
 }
@@ -79,19 +117,29 @@ fn read_input(path:&Path, metadata:&Metadata, total:&mut u64)->Result<Input> {
     }
     let mut file:File=options.open(path)?;
     let opened=file.metadata()?;
+    #[cfg(windows)] let identity=windows_identity(&file)?;
     if !opened.is_file() || before!=Stamp::of(&opened)? { return Err(refusal()); }
     let mut bytes=Vec::new();(&mut file).take(metadata.len()+1).read_to_end(&mut bytes)?;
     if bytes.len() as u64!=metadata.len() || before!=Stamp::of(&file.metadata()?)?
         || before!=Stamp::of(&path_metadata(path)?)? || path.canonicalize()?!=path
     { return Err(refusal()); }
-    Ok(Input{stamp:before,sha256:raw_content_fingerprint(&bytes)})
+    #[cfg(windows)] {
+        // Stable APIs on the actual held handles; no nightly MetadataExt identity
+        // methods and no missing-ID fallback. Reopening also detects replacement.
+        if identity!=windows_identity(&file)? || identity!=windows_identity(&options.open(path)?)? {
+            return Err(refusal());
+        }
+    }
+    Ok(Input{stamp:before,sha256:raw_content_fingerprint(&bytes),
+        #[cfg(windows)] identity,
+    })
 }
 fn observe(root:&Path,excluded:&[PathBuf])->Result<Snapshot> {
     let mut result=Snapshot{directories:BTreeMap::new(),files:BTreeMap::new()};
     let mut pending=vec![(root.to_owned(),0usize)];let mut entries=0;let mut total=0;
     while let Some((directory,depth))=pending.pop() {
         if depth>MAX_DEPTH || directory.canonicalize()?!=directory { return Err(refusal()); }
-        let before=directory_identity(&path_metadata(&directory)?)?;
+        let before=directory_identity(&path_metadata(&directory)?,&directory)?;
         for entry in fs::read_dir(&directory)? {
             let entry=entry?; entries+=1;
             if entries>MAX_ENTRIES { return Err(refusal()); }
@@ -102,7 +150,7 @@ fn observe(root:&Path,excluded:&[PathBuf])->Result<Snapshot> {
             if metadata.is_dir() { pending.push((path,depth+1)); }
             else { result.files.insert(path.clone(),read_input(&path,&metadata,&mut total)?); }
         }
-        if directory_identity(&path_metadata(&directory)?)?!=before { return Err(refusal()); }
+        if directory_identity(&path_metadata(&directory)?,&directory)?!=before { return Err(refusal()); }
         result.directories.insert(directory,before);
     }
     Ok(result)
