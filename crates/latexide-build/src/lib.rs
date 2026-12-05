@@ -62,6 +62,13 @@ impl BuildSupervisor {
     pub fn last_successful_pdf(&self) -> Option<PathBuf> { self.shared.lock().ok()?.last_success.clone() }
 
     pub fn start(&mut self, request: BuildRequest) -> Result<String> {
+        self.start_with_preflight(request,|_,_|Ok(()))
+    }
+
+    /// Host-owned admission runs on the compiler worker while status is queued.
+    /// It shares the original deadline/cancellation; no new wire authority.
+    pub fn start_with_preflight<F>(&mut self, request: BuildRequest, preflight:F) -> Result<String>
+    where F:FnOnce(&AtomicBool,Duration)->Result<()>+Send+'static {
         if self.latest().is_some_and(|record| !record.state.is_terminal()) {
             return Err(CoreError::new("build_busy", "Ehhez a projekthez már fut fordítás."));
         }
@@ -90,10 +97,21 @@ impl BuildSupervisor {
         let shared = Arc::clone(&self.shared);
         let build_id = id.clone();
         self.worker = Some(thread::Builder::new().name("latexide-compiler".into()).spawn(move || {
-            if let Ok(mut state) = shared.lock() {
-                if let Some(record) = state.records.iter_mut().find(|record| record.id == build_id) { record.state = BuildState::Running; }
-            }
-            let result = execute(&request, &root, &source, &output, &cancel);
+            let admission_started=Instant::now();
+            let result=preflight(&cancel,request.timeout).and_then(|()| {
+                if cancel.load(Ordering::Acquire) {
+                    return Err(CoreError::new("build_cancelled","Build admission cancelled"));
+                }
+                let mut request=request;
+                request.timeout=request.timeout.saturating_sub(admission_started.elapsed());
+                if request.timeout.is_zero() {
+                    return Err(CoreError::new("build_input_timeout","Build admission exceeded the existing deadline"));
+                }
+                if let Ok(mut state)=shared.lock() {
+                    if let Some(record)=state.records.iter_mut().find(|record|record.id==build_id) {record.state=BuildState::Running;}
+                }
+                execute(&request,&root,&source,&output,&cancel)
+            });
             let mut state = match shared.lock() { Ok(state) => state, Err(_) => return };
             if let Some(record) = state.records.iter_mut().find(|record| record.id == build_id) {
                 match result {
@@ -105,7 +123,11 @@ impl BuildSupervisor {
                         record.diagnostics = parse_diagnostics(&record.log);
                         if outcome.state == BuildState::Succeeded { record.pdf_path = Some(pdf_output(&output, &source)); }
                     }
-                    Err(error) => { record.state = BuildState::Failed; record.log = error.to_string(); }
+                    Err(error) => {
+                        record.state=if cancel.load(Ordering::Acquire) || error.code=="build_cancelled" {BuildState::Cancelled}
+                            else if error.code=="build_input_timeout" {BuildState::TimedOut} else {BuildState::Failed};
+                        record.log=error.to_string();
+                    }
                 }
                 let success = record.pdf_path.clone();
                 if success.is_some() { state.last_success = success; }

@@ -6,8 +6,9 @@
 //! binary files, are bound before start; no missing/symlink/quota fallback.
 use super::CompilerSettings;
 use latexide_core::{CoreError, Result, Workspace, services::vfs::raw_content_fingerprint};
-use std::{cell::Cell, collections::BTreeMap, fs::{self, File, Metadata, OpenOptions},
-    io::Read, path::{Path, PathBuf}, time::SystemTime};
+use std::{collections::{BTreeMap, BTreeSet}, fs::{self, File, Metadata, OpenOptions},
+    io::Read, path::{Path, PathBuf}, time::{Duration, Instant, SystemTime},
+    sync::{Arc, mpsc::{self, Receiver, SyncSender, RecvTimeoutError}, atomic::{AtomicBool, AtomicU64, Ordering}}, thread::{self, JoinHandle}};
 
 const MAX_ENTRIES: usize = 10_000;
 const MAX_DEPTH: usize = 64;
@@ -99,7 +100,7 @@ fn directory_identity(m:&Metadata,path:&Path)->Result<String> {
     }
     #[cfg(not(any(unix,windows)))] { let _=m; Err(refusal()) }
 }
-fn read_input(path:&Path, metadata:&Metadata, total:&mut u64)->Result<Input> {
+fn read_input(path:&Path, metadata:&Metadata, total:&mut u64,stop:&AtomicBool)->Result<Input> {
     if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len()>MAX_FILE_BYTES {
         return Err(refusal());
     }
@@ -119,7 +120,14 @@ fn read_input(path:&Path, metadata:&Metadata, total:&mut u64)->Result<Input> {
     let opened=file.metadata()?;
     #[cfg(windows)] let identity=windows_identity(&file)?;
     if !opened.is_file() || before!=Stamp::of(&opened)? { return Err(refusal()); }
-    let mut bytes=Vec::new();(&mut file).take(metadata.len()+1).read_to_end(&mut bytes)?;
+    let mut bytes=Vec::new();
+    {
+        let mut reader=(&mut file).take(metadata.len()+1);let mut block=[0u8;64*1024];
+        loop {
+            if stop.load(Ordering::Acquire) {return Err(refusal());}
+            let read=reader.read(&mut block)?;if read==0 {break;}bytes.extend_from_slice(&block[..read]);
+        }
+    }
     if bytes.len() as u64!=metadata.len() || before!=Stamp::of(&file.metadata()?)?
         || before!=Stamp::of(&path_metadata(path)?)? || path.canonicalize()?!=path
     { return Err(refusal()); }
@@ -134,10 +142,12 @@ fn read_input(path:&Path, metadata:&Metadata, total:&mut u64)->Result<Input> {
         #[cfg(windows)] identity,
     })
 }
-fn observe(root:&Path,excluded:&[PathBuf])->Result<Snapshot> {
+fn observe(root:&Path,excluded:&[PathBuf],stop:&AtomicBool,captures:&AtomicU64)->Result<Snapshot> {
+    captures.fetch_add(1,Ordering::Relaxed);
     let mut result=Snapshot{directories:BTreeMap::new(),files:BTreeMap::new()};
     let mut pending=vec![(root.to_owned(),0usize)];let mut entries=0;let mut total=0;
     while let Some((directory,depth))=pending.pop() {
+        if stop.load(Ordering::Acquire) {return Err(refusal());}
         if depth>MAX_DEPTH || directory.canonicalize()?!=directory { return Err(refusal()); }
         let before=directory_identity(&path_metadata(&directory)?,&directory)?;
         for entry in fs::read_dir(&directory)? {
@@ -148,43 +158,175 @@ fn observe(root:&Path,excluded:&[PathBuf])->Result<Snapshot> {
             let metadata=path_metadata(&path)?;
             if metadata.file_type().is_symlink() { return Err(refusal()); }
             if metadata.is_dir() { pending.push((path,depth+1)); }
-            else { result.files.insert(path.clone(),read_input(&path,&metadata,&mut total)?); }
+            else { result.files.insert(path.clone(),read_input(&path,&metadata,&mut total,stop)?); }
         }
         if directory_identity(&path_metadata(&directory)?,&directory)?!=before { return Err(refusal()); }
         result.directories.insert(directory,before);
     }
     Ok(result)
 }
+/// Cached raw admission remains valid until a filesystem change signal. This
+/// bounded background walk checks names, object IDs and OS change stamps only;
+/// unchanged large assets are not repeatedly read or hashed. It is an eventual
+/// local-filesystem observer, not an atomic snapshot or hostile-process watcher.
+fn metadata_unchanged(root:&Path,excluded:&[PathBuf],admitted:&Snapshot,stop:&AtomicBool)->Result<bool> {
+    let mut pending=vec![(root.to_owned(),0usize)];let mut names=BTreeSet::new();
+    let mut directories=BTreeSet::new();let mut entries=0;
+    while let Some((directory,depth))=pending.pop() {
+        if stop.load(Ordering::Acquire) {return Ok(false);}
+        if depth>MAX_DEPTH || directory.canonicalize()?!=directory {return Ok(false);}
+        let identity=directory_identity(&path_metadata(&directory)?,&directory)?;
+        if admitted.directories.get(&directory)!=Some(&identity) {return Ok(false);}
+        directories.insert(directory.clone());
+        for entry in fs::read_dir(&directory)? {
+            if stop.load(Ordering::Acquire) {return Ok(false);}
+            let path=entry?.path();entries+=1;
+            if entries>MAX_ENTRIES {return Err(refusal());}
+            if excluded.iter().any(|p|path.starts_with(p)) {continue;}
+            let metadata=path_metadata(&path)?;
+            if metadata.file_type().is_symlink() {return Ok(false);}
+            if metadata.is_dir() {pending.push((path,depth+1));continue;}
+            let Some(original)=admitted.files.get(&path) else {return Ok(false)};
+            if !metadata.is_file() || original.stamp!=Stamp::of(&metadata)? {return Ok(false);}
+            #[cfg(windows)] {
+                use std::os::windows::fs::OpenOptionsExt;
+                let file=OpenOptions::new().read(true).custom_flags(0x00200000).open(&path)?;
+                if original.identity!=windows_identity(&file)? {return Ok(false);}
+            }
+            names.insert(path);
+        }
+        if directory_identity(&path_metadata(&directory)?,&directory)?!=identity {return Ok(false);}
+    }
+    Ok(names.len()==admitted.files.len() && directories.len()==admitted.directories.len())
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+struct ObservationBinding {operation:String,owner:String}
+struct ObserverState {
+    binding:ObservationBinding,stale:AtomicBool,stop:Arc<AtomicBool>,ready:AtomicBool,
+    started:AtomicU64,completed:AtomicU64,finished:AtomicBool,input_count:AtomicU64,raw_captures:AtomicU64,
+    #[cfg(test)] pause:AtomicBool,#[cfg(test)] paused:AtomicBool,
+}
+impl ObserverState {
+    fn publish(&self,binding:&ObservationBinding,generation:u64,unchanged:bool)->bool {
+        if &self.binding!=binding || generation!=self.started.load(Ordering::Acquire)
+            || generation<=self.completed.load(Ordering::Acquire) {return false;}
+        if !unchanged {self.stale.store(true,Ordering::Release);}
+        self.completed.store(generation,Ordering::Release);true
+    }
+}
+pub(super) struct Admission {receiver:Receiver<Result<()>>,stop:Arc<AtomicBool>}
+impl Admission {
+    pub(super) fn wait(self,cancel:&AtomicBool,timeout:Duration)->Result<()> {
+        let started=Instant::now();
+        loop {
+            if cancel.load(Ordering::Acquire) || self.stop.load(Ordering::Acquire) {
+                self.stop.store(true,Ordering::Release);
+                return Err(CoreError::new("build_cancelled","Build input admission cancelled"));
+            }
+            if started.elapsed()>=timeout {
+                self.stop.store(true,Ordering::Release);
+                return Err(CoreError::new("build_input_timeout","Build input admission exceeded the existing deadline"));
+            }
+            match self.receiver.recv_timeout(Duration::from_millis(5).min(timeout.saturating_sub(started.elapsed()))) {
+                Ok(result)=>return result,
+                Err(RecvTimeoutError::Disconnected)=>return Err(refusal()),
+                Err(RecvTimeoutError::Timeout)=>{},
+            }
+        }
+    }
+}
 pub(super) struct BuildInputs {
-    root:PathBuf, owner:String, excluded:Vec<PathBuf>, admitted:Snapshot,
-    revisions:BTreeMap<String,u64>, stale:Cell<bool>,
+    root:PathBuf,owner:String,output:PathBuf,cache:PathBuf,main:String,
+    revisions:BTreeMap<String,u64>,state:Option<Arc<ObserverState>>,worker:Option<JoinHandle<()>>,
+    sender:Option<SyncSender<Result<()>>>,stop:Arc<AtomicBool>,
+    #[cfg(test)] pub(super) pause_on_bind:bool,
+}
+fn capture_domain(root:&Path,output:&Path,cache:&Path,main:&str,stop:&AtomicBool,captures:&AtomicU64)->Result<(Vec<PathBuf>,Snapshot)> {
+    if root.canonicalize()?!=root {return Err(refusal());}
+    let mut excluded=vec![root.join(".git"),root.join(".latexide")];
+    for directory in [output,cache] {
+        fs::create_dir_all(directory)?;let path=directory.canonicalize()?;
+        if root.starts_with(&path) {return Err(refusal());}excluded.push(path);
+    }
+    let main_path=root.join(main).canonicalize()?;
+    if !main_path.starts_with(root) || excluded.iter().any(|p|main_path.starts_with(p)) {return Err(refusal());}
+    let admitted=observe(root,&excluded,stop,captures)?;
+    if !admitted.files.contains_key(&main_path) {return Err(refusal());}
+    Ok((excluded,admitted))
 }
 impl BuildInputs {
-    pub(super) fn capture(workspace:&Workspace,compiler:&CompilerSettings,main:&str)->Result<Self> {
-        let root=workspace.root().canonicalize()?;
-        let mut excluded=vec![root.join(".git"),root.join(".latexide")];
-        for directory in [&compiler.output,&compiler.cache] {
-            fs::create_dir_all(directory)?;
-            let path=directory.canonicalize()?;
-            if root.starts_with(&path) { return Err(refusal()); }
-            excluded.push(path);
-        }
-        let main_path=root.join(main).canonicalize()?;
-        if !main_path.starts_with(&root) || excluded.iter().any(|p|main_path.starts_with(p)) { return Err(refusal()); }
-        let admitted=observe(&root,&excluded)?;
-        if !admitted.files.contains_key(&main_path) { return Err(refusal()); }
-        Ok(Self {root,owner:workspace.capture_owner_identity(),excluded,admitted,
-            revisions:workspace.document_infos().into_iter().map(|d|(d.id,d.revision)).collect(),stale:Cell::new(false)})
+    /// Memory-only preparation under the Runtime lock. Raw-byte admission and
+    /// all later filesystem observations happen on the owned observer worker.
+    pub(super) fn prepare(workspace:&Workspace,compiler:&CompilerSettings,main:&str)->(Self,Admission) {
+        let (sender,receiver)=mpsc::sync_channel(1);let stop=Arc::new(AtomicBool::new(false));
+        (Self{root:workspace.root().to_owned(),owner:workspace.capture_owner_identity(),output:compiler.output.clone(),
+            cache:compiler.cache.clone(),main:main.into(),revisions:workspace.document_infos().into_iter().map(|d|(d.id,d.revision)).collect(),
+            state:None,worker:None,sender:Some(sender),stop:Arc::clone(&stop),#[cfg(test)] pause_on_bind:false},Admission{receiver,stop})
     }
-    pub(super) fn stale(&self,workspace:&Workspace)->bool {
-        // A newly opened untouched document starts at revision1; read-only tab
-        // changes are harmless. Edit/Undo ABA still advances its real revision.
-        let changed= self.stale.get() || workspace.root()!=self.root
-            || workspace.capture_owner_identity()!=self.owner
+    #[cfg(test)]
+    pub(super) fn capture(workspace:&Workspace,compiler:&CompilerSettings,main:&str)->Result<Self> {
+        let (mut value,admission)=Self::prepare(workspace,compiler,main);value.bind("fixture")?;
+        admission.wait(&AtomicBool::new(false),Duration::from_secs(2))?;Ok(value)
+    }
+    pub(super) fn bind(&mut self,operation:&str)->Result<()> {
+        if operation.is_empty() || self.state.is_some() {return Err(refusal());}
+        let sender=self.sender.take().ok_or_else(refusal)?;
+        let state=Arc::new(ObserverState {binding:ObservationBinding{operation:operation.into(),owner:self.owner.clone()},
+            stale:AtomicBool::new(false),stop:Arc::clone(&self.stop),ready:AtomicBool::new(false),started:AtomicU64::new(0),
+            completed:AtomicU64::new(0),finished:AtomicBool::new(false),input_count:AtomicU64::new(0),raw_captures:AtomicU64::new(0),
+            #[cfg(test)] pause:AtomicBool::new(self.pause_on_bind),#[cfg(test)] paused:AtomicBool::new(false)});
+        let root=self.root.clone();let output=self.output.clone();let cache=self.cache.clone();let main=self.main.clone();
+        let shared=Arc::clone(&state);let binding=state.binding.clone();
+        let worker=thread::Builder::new().name("build-input-observer".into()).spawn(move || {
+            #[cfg(test)] pause_observer(&shared);
+            let captured=capture_domain(&root,&output,&cache,&main,&shared.stop,&shared.raw_captures);
+            let (excluded,admitted)=match captured {
+                Ok(value) if !shared.stop.load(Ordering::Acquire)=>value,
+                result=>{
+                    shared.stale.store(true,Ordering::Release);
+                    let error=result.err().unwrap_or_else(refusal);let _=sender.send(Err(error));
+                    shared.finished.store(true,Ordering::Release);return;
+                }
+            };
+            shared.input_count.store(admitted.files.len() as u64,Ordering::Release);
+            shared.ready.store(true,Ordering::Release);let _=sender.send(Ok(()));
+            while !shared.stop.load(Ordering::Acquire) && !shared.stale.load(Ordering::Acquire) {
+                #[cfg(test)] pause_observer(&shared);
+                if shared.stop.load(Ordering::Acquire) {break;}
+                let Some(generation)=shared.started.load(Ordering::Acquire).checked_add(1) else {
+                    shared.stale.store(true,Ordering::Release);break;
+                };
+                shared.started.store(generation,Ordering::Release);
+                let unchanged=metadata_unchanged(&root,&excluded,&admitted,&shared.stop).unwrap_or(false);
+                shared.publish(&binding,generation,unchanged);thread::park_timeout(Duration::from_millis(100));
+            }
+            shared.finished.store(true,Ordering::Release);
+        })?;
+        self.state=Some(state);self.worker=Some(worker);Ok(())
+    }
+    pub(super) fn stale(&self,workspace:&Workspace,operation:&str)->bool {
+        let Some(state)=&self.state else {return true;};
+        // No filesystem, hash, join or worker lock on GetOperation. Pending
+        // admission is unavailable, distinct from a permanently stale binding.
+        let invalid=state.stale.load(Ordering::Acquire) || state.binding.operation!=operation
+            || state.binding.owner!=workspace.capture_owner_identity() || workspace.root()!=self.root
             || workspace.document_infos().iter().any(|d| d.dirty
-                || self.revisions.get(&d.id).map_or(d.revision!=1,|r|*r!=d.revision))
-            || observe(&self.root,&self.excluded).map_or(true,|current|current!=self.admitted);
-        self.stale.set(changed);changed
+                || self.revisions.get(&d.id).map_or(d.revision!=1,|r|*r!=d.revision));
+        if invalid {state.stale.store(true,Ordering::Release);if let Some(worker)=&self.worker {worker.thread().unpark();}}
+        invalid || !state.ready.load(Ordering::Acquire)
+    }
+}
+#[cfg(test)]
+fn pause_observer(state:&ObserverState) {
+    while state.pause.load(Ordering::Acquire) && !state.stop.load(Ordering::Acquire) {
+        state.paused.store(true,Ordering::Release);thread::park_timeout(Duration::from_millis(1));
+    }
+    state.paused.store(false,Ordering::Release);
+}
+impl Drop for BuildInputs {
+    fn drop(&mut self) {
+        self.stop.store(true,Ordering::Release);
+        if let Some(worker)=self.worker.take() {worker.thread().unpark();let _=worker.join();}
     }
 }
 

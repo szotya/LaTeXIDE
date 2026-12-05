@@ -2,7 +2,7 @@ use latexide_build::{Backend, BuildRequest, BuildSupervisor, Engine};
 use latexide_core::{CoreError, DocumentSnapshot, Workspace};
 use latexide_protocol::{READ_CHUNK_BYTES, Reply, Request};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, path::PathBuf, time::Duration};
+use std::{collections::{BTreeMap, VecDeque}, path::PathBuf, time::Duration};
 
 #[path = "runtime_transactions.rs"]
 pub(crate) mod transactions;
@@ -47,6 +47,8 @@ pub struct Runtime {
     supervisor: BuildSupervisor,
     build_revisions: BTreeMap<String, Vec<(String, u64)>>,
     build_inputs: BTreeMap<String, build_inputs::BuildInputs>,
+    build_order: VecDeque<String>,
+    #[cfg(test)] test_pause_build_observer:bool,
     composition: Option<String>,
 }
 
@@ -73,8 +75,23 @@ impl Runtime {
             supervisor: BuildSupervisor::new(),
             build_revisions: BTreeMap::new(),
             build_inputs: BTreeMap::new(),
+            build_order: VecDeque::new(),
+            #[cfg(test)] test_pause_build_observer:false,
             composition: None,
         }
+    }
+
+    fn remember_build(&mut self,id:String,mut inputs:build_inputs::BuildInputs,sources:Vec<(String,u64)>)->Result<(),CoreError> {
+        inputs.bind(&id)?;
+        self.build_revisions.insert(id.clone(),sources);
+        self.build_inputs.insert(id.clone(),inputs);
+        self.build_order.push_back(id);
+        while self.build_order.len()>8 {
+            if let Some(old)=self.build_order.pop_front() {
+                self.build_revisions.remove(&old);self.build_inputs.remove(&old);
+            }
+        }
+        Ok(())
     }
 
     fn operation(&self, id: &str) -> Result<Value, CoreError> {
@@ -83,7 +100,7 @@ impl Runtime {
         })?;
         let current = self.workspace.document_infos();
         let sources = self.build_revisions.get(id);
-        let stale = self.build_inputs.get(id).is_none_or(|inputs| inputs.stale(&self.workspace))
+        let stale = self.build_inputs.get(id).is_none_or(|inputs| inputs.stale(&self.workspace,id))
             || current.iter().any(|document| document.dirty)
             || sources.is_some_and(|sources| {
                 sources.iter().any(|(id, revision)| {
@@ -380,8 +397,10 @@ impl Runtime {
                 // Bind a conservative superset of every project-local compiler
                 // input, including unopened chapters and binary assets. A later
                 // MCP Save must not requalify an older completed PDF.
-                let inputs = build_inputs::BuildInputs::capture(&self.workspace, compiler, &main_file)?;
-                let id = self.supervisor.start(BuildRequest {
+                let (inputs,admission)=build_inputs::BuildInputs::prepare(&self.workspace,compiler,&main_file);
+                #[cfg(test)] let mut inputs=inputs;
+                #[cfg(test)] {inputs.pause_on_bind=self.test_pause_build_observer;}
+                let id = self.supervisor.start_with_preflight(BuildRequest {
                     root: self.workspace.root().to_owned(),
                     main_file,
                     compiler_path: compiler.path.clone(),
@@ -389,19 +408,11 @@ impl Runtime {
                     output_directory: compiler.output.clone(),
                     timeout: compiler.timeout,
                     backend: compiler.backend,
-                })?;
-                self.build_inputs.insert(id.clone(), inputs);
-                self.build_revisions.insert(
-                    id.clone(),
-                    sources
-                        .into_iter()
-                        .map(|document| (document.id, document.revision))
-                        .collect(),
-                );
-                while self.build_revisions.len() > 8 {
-                    if let Some((id, _)) = self.build_revisions.pop_first() {
-                        self.build_inputs.remove(&id);
-                    }
+                },move |cancel,timeout|admission.wait(cancel,timeout))?;
+                let sources=sources.into_iter().map(|document|(document.id,document.revision)).collect();
+                if let Err(error)=self.remember_build(id.clone(),inputs,sources) {
+                    let _=self.supervisor.cancel(&id);
+                    return Err(error);
                 }
                 Ok(json!({"id":id}))
             }

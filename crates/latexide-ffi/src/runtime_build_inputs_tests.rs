@@ -64,12 +64,12 @@ impl Drop for Fixture {fn drop(&mut self){let _=fs::remove_dir_all(&self.root);}
 #[test]
 fn unopened_inputs_readonly_open_and_generated_output_stay_current() {
     let mut f=Fixture::new();let inputs=f.capture();
-    assert_eq!(inputs.admitted.files.len(),3);assert!(!inputs.stale(&f.runtime.workspace));
-    f.open("chapter.tex");assert!(!inputs.stale(&f.runtime.workspace));
+    assert_eq!(inputs.state.as_ref().unwrap().input_count.load(Ordering::Acquire),3);assert!(!inputs.stale(&f.runtime.workspace,"fixture"));
+    f.open("chapter.tex");assert!(!inputs.stale(&f.runtime.workspace,"fixture"));
     fs::write(f.root.join("output/new.pdf"),b"generated").unwrap();
     fs::create_dir_all(f.root.join("project/.latexide")).unwrap();
     fs::write(f.root.join("project/.latexide/session.json"),b"private").unwrap();
-    assert!(!inputs.stale(&f.runtime.workspace));
+    assert!(!inputs.stale(&f.runtime.workspace,"fixture"));
 }
 #[test]
 fn unopened_mcp_edit_save_and_shared_undo_cannot_refresh_old_input_binding() {
@@ -77,16 +77,16 @@ fn unopened_mcp_edit_save_and_shared_undo_cannot_refresh_old_input_binding() {
     f.edit(1,"New");f.save(2);
     assert!(!f.runtime.workspace.snapshot("chapter.tex").unwrap().dirty);
     assert_eq!(fs::read(f.root.join("project/chapter.tex")).unwrap(),b"\xef\xbb\xbfNew\r\n");
-    assert!(inputs.stale(&f.runtime.workspace));
-    f.call(Request::Undo);f.save(3);assert!(inputs.stale(&f.runtime.workspace));
-    f.call(Request::Redo);assert!(inputs.stale(&f.runtime.workspace));
+    assert!(inputs.stale(&f.runtime.workspace,"fixture"));
+    f.call(Request::Undo);f.save(3);assert!(inputs.stale(&f.runtime.workspace,"fixture"));
+    f.call(Request::Redo);assert!(inputs.stale(&f.runtime.workspace,"fixture"));
 }
 #[test]
 fn unopened_edit_undo_aba_is_stale_even_before_any_poll_or_save() {
     let mut f=Fixture::new();let inputs=f.capture();f.open("chapter.tex");
     f.edit(1,"New");f.call(Request::Undo);
     assert!(!f.runtime.workspace.snapshot("chapter.tex").unwrap().dirty);
-    assert!(inputs.stale(&f.runtime.workspace));
+    assert!(inputs.stale(&f.runtime.workspace,"fixture"));
 }
 #[test]
 fn binary_hidden_added_missing_and_replaced_inputs_are_not_fresh() {
@@ -99,14 +99,14 @@ fn binary_hidden_added_missing_and_replaced_inputs_are_not_fresh() {
             3=>{fs::rename(&p,f.root.join("original.bin")).unwrap();fs::write(&p,[0,255,1,2]).unwrap();},
             _=>{fs::create_dir(f.root.join("project/new")).unwrap();}
         }
-        assert!(inputs.stale(&f.runtime.workspace),"action{action}");
+        wait_stale(&inputs,&f.runtime.workspace);
     }
 }
 #[test]
 fn foreign_workspace_same_root_owner_and_input_scope_refuse_freshness() {
     let f=Fixture::new();let inputs=f.capture();
     let replaced=Workspace::open(f.root.join("project")).unwrap();
-    assert!(inputs.stale(&replaced));
+    assert!(inputs.stale(&replaced,"fixture"));
     let mut settings=f.settings();settings.output=f.root.join("project");
     assert!(BuildInputs::capture(&f.runtime.workspace,&settings,"main.tex").is_err());
     settings=f.settings();settings.output=f.root.join("project/generated");
@@ -125,12 +125,12 @@ fn symlink_input_and_retargeted_parent_refuse_instead_of_following() {
     use std::os::unix::fs::symlink;
     let f=Fixture::new();let inputs=f.capture();
     symlink(f.root.join("project/chapter.tex"),f.root.join("project/alias.tex")).unwrap();
-    assert!(inputs.stale(&f.runtime.workspace));
+    wait_stale(&inputs,&f.runtime.workspace);
     assert!(BuildInputs::capture(&f.runtime.workspace,&f.settings(),"main.tex").is_err());
     let g=Fixture::new();let inputs=g.capture();
     fs::rename(g.root.join("project"),g.root.join("old-project")).unwrap();
     symlink(g.root.join("old-project"),g.root.join("project")).unwrap();
-    assert!(inputs.stale(&g.runtime.workspace));
+    wait_stale(&inputs,&g.runtime.workspace);
 }
 #[cfg(unix)]
 #[test]
@@ -148,4 +148,97 @@ fn operation_binds_completed_pdf_to_unopened_mcp_saved_input_and_new_generation(
     let current=f.call(Request::GetOperation{id:fresh});
     assert_ne!(fs::read(current["pdf_path"].as_str().unwrap()).unwrap(),old_bytes);
     assert_eq!(f.call(Request::GetOperation{id:old})["stale"],true);
+}
+
+fn wait_stale(inputs:&BuildInputs,workspace:&Workspace) {
+    let deadline=Instant::now()+Duration::from_secs(2);
+    while !inputs.stale(workspace,"fixture") {
+        assert!(Instant::now()<deadline,"owned metadata observer did not report the actual change");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+fn wait_flag(flag:&AtomicBool) {
+    let deadline=Instant::now()+Duration::from_secs(1);
+    while !flag.load(Ordering::Acquire) {assert!(Instant::now()<deadline);thread::sleep(Duration::from_millis(1));}
+}
+#[test]
+fn late_foreign_or_older_observations_cannot_restore_stale_and_observer_joins() {
+    let f=Fixture::new();let inputs=f.capture();let state=Arc::clone(inputs.state.as_ref().unwrap());
+    state.pause.store(true,Ordering::Release);inputs.worker.as_ref().unwrap().thread().unpark();wait_flag(&state.paused);
+    state.started.store(100,Ordering::Release);state.stale.store(true,Ordering::Release);
+    let foreign=ObservationBinding{operation:"foreign".into(),owner:state.binding.owner.clone()};
+    assert!(!state.publish(&foreign,100,true));assert!(!state.publish(&state.binding,99,true));
+    assert!(state.publish(&state.binding,100,true));assert!(!state.publish(&state.binding,100,true));
+    assert!(inputs.stale(&f.runtime.workspace,"fixture"));
+    drop(inputs);assert!(state.finished.load(Ordering::Acquire));
+}
+#[test]
+fn build_retention_follows_admission_fifo_even_when_clock_ids_sort_backwards() {
+    let mut f=Fixture::new();let ids=["9","8","7","6","5","4","3","2","1","0"];
+    for id in ids {
+        let(inputs,admission)=BuildInputs::prepare(&f.runtime.workspace,&f.settings(),"main.tex");
+        f.runtime.remember_build(id.into(),inputs,Vec::new()).unwrap();
+        admission.wait(&AtomicBool::new(false),Duration::from_secs(2)).unwrap();
+    }
+    assert_eq!(f.runtime.build_order.iter().map(String::as_str).collect::<Vec<_>>(),ids[2..]);
+    assert_eq!(f.runtime.build_inputs.len(),8);assert_eq!(f.runtime.build_revisions.len(),8);
+    for id in &ids[2..] {assert!(f.runtime.build_inputs.contains_key(*id));assert!(f.runtime.build_revisions.contains_key(*id));}
+    assert!(!f.runtime.build_inputs.contains_key("9"));assert!(!f.runtime.build_revisions.contains_key("8"));
+}
+#[cfg(unix)]
+#[test]
+fn status_reads_cached_state_without_hashing_or_waiting_for_paused_observer() {
+    let mut f=Fixture::new();let id=f.build();let state=Arc::clone(f.runtime.build_inputs[&id].state.as_ref().unwrap());
+    state.pause.store(true,Ordering::Release);f.runtime.build_inputs[&id].worker.as_ref().unwrap().thread().unpark();wait_flag(&state.paused);
+    let captures=state.raw_captures.load(Ordering::Acquire);assert_eq!(captures,1);
+    let(tx,rx)=std::sync::mpsc::channel();
+    thread::scope(|scope| {
+        let worker=scope.spawn(|| {
+            for _ in 0..100 {assert_eq!(f.call(Request::GetOperation{id:id.clone()})["stale"],false);}
+            tx.send(()).unwrap();
+        });
+        let responsive=rx.recv_timeout(Duration::from_secs(1)).is_ok();
+        state.pause.store(false,Ordering::Release);
+        assert!(responsive,"status waited on a paused observation worker");worker.join().unwrap();
+    });
+    assert_eq!(state.raw_captures.load(Ordering::Acquire),captures,"status or unchanged observation re-read raw inputs");
+}
+#[cfg(unix)]
+fn blocked_admission(f:&mut Fixture,timeout:Duration)->(String,Arc<ObserverState>) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(f.root.join("compiler"),"#!/bin/sh\nprintf started > compiler-started\nexit 1\n").unwrap();
+    fs::set_permissions(f.root.join("compiler"),fs::Permissions::from_mode(0o700)).unwrap();
+    let mut settings=f.settings();settings.timeout=timeout;f.runtime.compiler=Some(settings);
+    f.runtime.test_pause_build_observer=true;
+    let id=f.call(Request::RequestBuild{main_file:"main.tex".into()})["id"].as_str().unwrap().to_owned();
+    let state=Arc::clone(f.runtime.build_inputs[&id].state.as_ref().unwrap());wait_flag(&state.paused);
+    assert_eq!(f.call(Request::GetOperation{id:id.clone()})["state"],"queued");
+    assert_eq!(f.call(Request::GetOperation{id:id.clone()})["stale"],true);
+    assert!(!f.root.join("project/compiler-started").exists());(id,state)
+}
+#[cfg(unix)]
+#[test]
+fn pending_admission_does_not_block_status_or_cancel_and_never_starts_compiler() {
+    let mut f=Fixture::new();let(id,state)=blocked_admission(&mut f,Duration::from_secs(2));
+    f.call(Request::CancelBuild{id:id.clone()});let deadline=Instant::now()+Duration::from_secs(1);
+    loop {
+        let status=f.call(Request::GetOperation{id:id.clone()});
+        if status["state"]=="cancelled" {break;}
+        assert!(Instant::now()<deadline);thread::sleep(Duration::from_millis(5));
+    }
+    wait_flag(&state.finished);assert!(!state.ready.load(Ordering::Acquire));
+    assert!(!f.root.join("project/compiler-started").exists());
+}
+#[cfg(unix)]
+#[test]
+fn input_admission_uses_existing_build_deadline_and_cannot_launch_after_timeout() {
+    let mut f=Fixture::new();let(id,state)=blocked_admission(&mut f,Duration::from_secs(2));
+    let deadline=Instant::now()+Duration::from_secs(3);
+    loop {
+        let status=f.call(Request::GetOperation{id:id.clone()});
+        if status["state"]=="timed_out" {break;}
+        assert!(Instant::now()<deadline);thread::sleep(Duration::from_millis(5));
+    }
+    wait_flag(&state.finished);assert!(!state.ready.load(Ordering::Acquire));
+    assert!(!f.root.join("project/compiler-started").exists());
 }
