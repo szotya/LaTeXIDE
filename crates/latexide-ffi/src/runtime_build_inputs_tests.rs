@@ -422,7 +422,7 @@ fn expired_absolute_admission_refuses_even_an_already_successful_capture() {
     for expired in [true,false] {
         let(tx,receiver)=std::sync::mpsc::sync_channel(1);let stop=Arc::new(AtomicBool::new(false));
         tx.send(Ok(expected.clone())).unwrap();drop(tx);
-        let admission=Admission{receiver,stop:Arc::clone(&stop)};
+        let admission=Admission{receiver,stop:Arc::clone(&stop),stale:Arc::new(AtomicBool::new(false))};
         let deadline=if expired {Instant::now()} else {Instant::now()+Duration::from_secs(1)};
         let result=admission.wait(&AtomicBool::new(false),&expected,deadline);
         if expired {assert_eq!(result.err().unwrap().code,"build_input_timeout");assert!(stop.load(Ordering::Acquire));}

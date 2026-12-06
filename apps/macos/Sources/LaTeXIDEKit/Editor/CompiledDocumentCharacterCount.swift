@@ -32,7 +32,9 @@ struct CompiledDocumentCharacterCount: Equatable, Sendable {
             try Task.checkCancellation()
             bytes += text.utf8.count
             guard bytes <= Self.maximumTextBytes else { throw CompiledDocumentCountFailure.limit }
-            count += Self.countExtractedText(text)
+            let pageCount = Self.countExtractedText(text)
+            guard pageCount > 0 else { throw CompiledDocumentCountFailure.noText }
+            count += pageCount
         }
         // A textless/scanned PDF is unavailable, never a fabricated zero.
         guard count > 0 else { throw CompiledDocumentCountFailure.noText }

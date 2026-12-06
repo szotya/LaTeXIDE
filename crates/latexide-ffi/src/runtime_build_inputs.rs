@@ -8,7 +8,7 @@ use super::CompilerSettings;
 use latexide_core::{CoreError, Result, Workspace, services::vfs::raw_content_fingerprint};
 use std::{collections::{BTreeMap, BTreeSet}, fs::{self, File, Metadata, OpenOptions},
     io::Read, path::{Path, PathBuf}, time::{Duration, Instant, SystemTime},
-    sync::{Arc, mpsc::{self, Receiver, SyncSender, RecvTimeoutError}, atomic::{AtomicBool, AtomicU64, Ordering}}, thread::{self, JoinHandle}};
+    sync::{Arc, OnceLock, mpsc::{self, Receiver, SyncSender, RecvTimeoutError}, atomic::{AtomicBool, AtomicU64, Ordering}}, thread::{self, JoinHandle}};
 
 const MAX_ENTRIES: usize = 10_000;
 const MAX_DEPTH: usize = 64;
@@ -289,7 +289,8 @@ fn metadata_with_limit<const SOURCE_LIMIT:usize>(root:&Path,excluded:&Exclusions
 #[derive(Clone,Debug,PartialEq,Eq)]
 struct ObservationBinding {operation:String,owner:String}
 struct ObserverState {
-    binding:ObservationBinding,stale:AtomicBool,stop:Arc<AtomicBool>,ready:AtomicBool,
+    binding:ObservationBinding,stale:Arc<AtomicBool>,stop:Arc<AtomicBool>,ready:AtomicBool,
+    admitted:OnceLock<Arc<Snapshot>>,
     started:AtomicU64,completed:AtomicU64,finished:AtomicBool,input_count:AtomicU64,raw_captures:AtomicU64,
     #[cfg(test)] pause:AtomicBool,#[cfg(test)] paused:AtomicBool,
 }
@@ -301,7 +302,7 @@ impl ObserverState {
         self.completed.store(generation,Ordering::Release);true
     }
 }
-pub(super) struct Admission {receiver:Receiver<Result<PathBuf>>,stop:Arc<AtomicBool>}
+pub(super) struct Admission {receiver:Receiver<Result<PathBuf>>,stop:Arc<AtomicBool>,stale:Arc<AtomicBool>}
 impl Admission {
     pub(super) fn wait(self,cancel:&AtomicBool,expected_main:&Path,deadline:Instant)->Result<()> {
         loop {
@@ -313,11 +314,19 @@ impl Admission {
                 self.stop.store(true,Ordering::Release);
                 return Err(CoreError::new("build_input_timeout","Build input admission exceeded the existing deadline"));
             }
+            // The observer can invalidate a completed message while its caller
+            // is waiting to run. Stale input is a refusal, never cancellation.
+            if self.stale.load(Ordering::Acquire) {
+                self.stop.store(true,Ordering::Release);return Err(refusal());
+            }
             match self.receiver.recv_timeout(Duration::from_millis(5).min(deadline.saturating_duration_since(Instant::now()))) {
                 Ok(result)=>{
                     // A ready message does not renew an expired/cancelled call
                     // if this thread was descheduled while waking from recv.
                     if cancel.load(Ordering::Acquire) || self.stop.load(Ordering::Acquire) || Instant::now()>=deadline {continue;}
+                    if self.stale.load(Ordering::Acquire) {
+                        self.stop.store(true,Ordering::Release);return Err(refusal());
+                    }
                     return result.and_then(|main|if main==expected_main {Ok(())} else {
                         self.stop.store(true,Ordering::Release);Err(refusal())
                     });
@@ -406,7 +415,7 @@ impl Drop for RetirementQueue {
 pub(super) struct BuildInputs {
     root:PathBuf,owner:String,output:PathBuf,cache:PathBuf,main:String,
     revisions:BTreeMap<String,u64>,state:Option<Arc<ObserverState>>,worker:Option<JoinHandle<()>>,
-    sender:Option<SyncSender<Result<PathBuf>>>,stop:Arc<AtomicBool>,
+    sender:Option<SyncSender<Result<PathBuf>>>,stop:Arc<AtomicBool>,stale:Arc<AtomicBool>,
     #[cfg(test)] pub(super) pause_on_bind:bool,
     #[cfg(test)] pause_before_ready:bool,
     #[cfg(test)] retirement_probe:Option<Box<dyn FnOnce()+Send>>,
@@ -577,10 +586,10 @@ impl BuildInputs {
     /// Memory-only preparation under the Runtime lock. Raw-byte admission and
     /// all later filesystem observations happen on the owned observer worker.
     pub(super) fn prepare(workspace:&Workspace,compiler:&CompilerSettings,main:&str)->(Self,Admission) {
-        let (sender,receiver)=mpsc::sync_channel(1);let stop=Arc::new(AtomicBool::new(false));
+        let (sender,receiver)=mpsc::sync_channel(1);let stop=Arc::new(AtomicBool::new(false));let stale=Arc::new(AtomicBool::new(false));
         (Self{root:workspace.root().to_owned(),owner:workspace.capture_owner_identity(),output:compiler.output.clone(),
             cache:compiler.cache.clone(),main:main.into(),revisions:workspace.document_infos().into_iter().map(|d|(d.id,d.revision)).collect(),
-            state:None,worker:None,sender:Some(sender),stop:Arc::clone(&stop),#[cfg(test)] pause_on_bind:false,#[cfg(test)] pause_before_ready:false,#[cfg(test)] retirement_probe:None},Admission{receiver,stop})
+            state:None,worker:None,sender:Some(sender),stop:Arc::clone(&stop),stale:Arc::clone(&stale),#[cfg(test)] pause_on_bind:false,#[cfg(test)] pause_before_ready:false,#[cfg(test)] retirement_probe:None},Admission{receiver,stop,stale})
     }
     #[cfg(test)]
     pub(super) fn capture(workspace:&Workspace,compiler:&CompilerSettings,main:&str)->Result<Self> {
@@ -597,7 +606,7 @@ impl BuildInputs {
         if operation.is_empty() || self.state.is_some() {return Err(refusal());}
         let sender=self.sender.take().ok_or_else(refusal)?;
         let state=Arc::new(ObserverState {binding:ObservationBinding{operation:operation.into(),owner:self.owner.clone()},
-            stale:AtomicBool::new(false),stop:Arc::clone(&self.stop),ready:AtomicBool::new(false),started:AtomicU64::new(0),
+            stale:Arc::clone(&self.stale),stop:Arc::clone(&self.stop),ready:AtomicBool::new(false),admitted:OnceLock::new(),started:AtomicU64::new(0),
             completed:AtomicU64::new(0),finished:AtomicBool::new(false),input_count:AtomicU64::new(0),raw_captures:AtomicU64::new(0),
             #[cfg(test)] pause:AtomicBool::new(self.pause_on_bind),#[cfg(test)] paused:AtomicBool::new(false)});
         let root=self.root.clone();let output=self.output.clone();let cache=self.cache.clone();let main=self.main.clone();
@@ -618,7 +627,14 @@ impl BuildInputs {
             #[cfg(test)] if pause_before_ready {shared.pause.store(true,Ordering::Release);pause_observer(&shared);}
             // The complete raw capture must still match before admission is
             // delivered. This narrows the window; it is not an atomic snapshot.
-            if !metadata_unchanged(&root,&excluded,&admitted,&shared.stop).unwrap_or(false) {
+            if shared.stale.load(Ordering::Acquire) || !metadata_unchanged(&root,&excluded,&admitted,&shared.stop).unwrap_or(false) {
+                shared.stale.store(true,Ordering::Release);let _=sender.send(Err(refusal()));
+                shared.finished.store(true,Ordering::Release);return;
+            }
+            // Share the immutable admitted map; status never rescans disk and
+            // does not clone the potentially large source-path collection.
+            let admitted=Arc::new(admitted);
+            if shared.admitted.set(Arc::clone(&admitted)).is_err() {
                 shared.stale.store(true,Ordering::Release);let _=sender.send(Err(refusal()));
                 shared.finished.store(true,Ordering::Release);return;
             }
@@ -645,7 +661,11 @@ impl BuildInputs {
         let invalid=self.stop.load(Ordering::Acquire) || state.stale.load(Ordering::Acquire) || state.binding.operation!=operation
             || state.binding.owner!=workspace.capture_owner_identity() || workspace.root()!=self.root
             || workspace.document_infos().iter().any(|d| d.dirty
-                || self.revisions.get(&d.id).map_or(d.revision!=1,|r|*r!=d.revision));
+                || self.revisions.get(&d.id).map_or_else(
+                    // A newly opened clean generated/private file was never
+                    // admitted. Its revision cannot invalidate source bytes.
+                    || state.admitted.get().is_some_and(|snapshot|snapshot.files.contains_key(&self.root.join(&d.id))) && d.revision!=1,
+                    |r|*r!=d.revision));
         if invalid {state.stale.store(true,Ordering::Release);if let Some(worker)=&self.worker {worker.thread().unpark();}}
         invalid || !state.ready.load(Ordering::Acquire)
     }
