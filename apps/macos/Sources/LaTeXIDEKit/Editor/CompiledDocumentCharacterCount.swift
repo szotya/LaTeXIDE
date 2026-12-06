@@ -22,7 +22,7 @@ struct CompiledDocumentCharacterCount: Equatable, Sendable {
         try self.init(document: document)
     }
 
-    fileprivate init(document: PDFDocument) throws {
+    init(document: PDFDocument) throws {
         try Task.checkCancellation()
         guard document.pageCount <= Self.maximumPages else { throw CompiledDocumentCountFailure.limit }
         var count = 0, bytes = 0

@@ -768,3 +768,41 @@ fn configured_route_binds_links_reached_through_another_links_target() {
     symlink(&cycle_b,&cycle_a).unwrap();symlink(&cycle_a,&cycle_b).unwrap();settings.output=cycle_a;
     assert!(BuildInputs::capture(&f.runtime.workspace,&settings,"main.tex").is_err());
 }
+
+
+#[test]
+fn queued_admission_refuses_an_already_invalidated_capture() {
+    let f=Fixture::new();let settings=f.settings();
+    let (mut value,admission)=BuildInputs::prepare(&f.runtime.workspace,&settings,"main.tex");
+    value.bind("queued-invalidated").unwrap();let state=Arc::clone(value.state.as_ref().unwrap());
+    wait_flag(&state.ready);
+    fs::write(f.root.join("project/chapter.tex"),b"changed while ready result was queued").unwrap();
+    wait_flag(&state.stale);wait_flag(&state.finished);
+    let result=admission.wait(&AtomicBool::new(false),&f.root.join("project/main.tex"),Instant::now()+Duration::from_secs(2));
+    drop(value);
+    assert!(result.is_err(),"already invalidated queued admission was accepted");
+    assert_eq!(result.unwrap_err().code,"build_inputs_unavailable");
+    let good=Fixture::new();let settings=good.settings();
+    let(mut value,admission)=BuildInputs::prepare(&good.runtime.workspace,&settings,"main.tex");
+    value.bind("queued-unchanged").unwrap();wait_flag(&value.state.as_ref().unwrap().ready);
+    admission.wait(&AtomicBool::new(false),&good.root.join("project/main.tex"),Instant::now()+Duration::from_secs(2)).unwrap();
+}
+
+#[test]
+fn first_open_clean_generated_revision_does_not_invalidate_admitted_sources() {
+    let mut f=Fixture::new();let mut settings=f.settings();settings.output=f.root.join("project/generated");
+    let inputs=BuildInputs::capture(&f.runtime.workspace,&settings,"main.tex").unwrap();
+    fs::write(settings.output.join("notes.tex"),b"Old").unwrap();
+    f.call(Request::OpenDocument{path:"generated/notes.tex".into()});
+    f.call(Request::ApplyEdits{document_id:"generated/notes.tex".into(),expected_revision:1,
+        edits:vec![TextEdit{start:Position{line:0,character:0},end:Position{line:0,character:3},text:"New".into()}]});
+    f.call(Request::SaveDocument{document_id:"generated/notes.tex".into(),expected_revision:2});
+    let info=f.runtime.workspace.snapshot("generated/notes.tex").unwrap();assert_eq!(info.revision,2);assert!(!info.dirty);
+    let stale=inputs.stale(&f.runtime.workspace,"fixture");drop(inputs);
+    assert!(!stale,"new clean generated revision was incorrectly treated as admitted source");
+    // A real admitted chapter first opened after capture still has immediate
+    // revision/Undo invalidation even though disk bytes never changed.
+    let mut g=Fixture::new();let inputs=g.capture();g.open("chapter.tex");g.edit(1,"New");g.call(Request::Undo);
+    assert!(!g.runtime.workspace.snapshot("chapter.tex").unwrap().dirty);
+    assert!(inputs.stale(&g.runtime.workspace,"fixture"));
+}

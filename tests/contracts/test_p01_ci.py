@@ -1606,4 +1606,34 @@ class FFIPartitionEndToEndTests(unittest.TestCase):
         path.write_text(json.dumps(row));path.chmod(0o600);envelope["records"][0]=m.a.binding(path)
         with self.assertRaises(ValueError):m.validate(proof)
 
+
+class P02SourceRoleScopeTests(unittest.TestCase):
+    def test_p02_complete_roles_do_not_include_the_core_unit_image(self):
+        # Real caller-pinned source catalog, inert image metadata only. Never
+        # compile or execute this fixture, and never replace production pins.
+        p01=module('p01_ci');p02=module('p02_ci')
+        self.assertIsNotNone(p02.catalog(ROOT))
+        self.assertEqual(p02.ROLES,{'canonical':'crates/latexide-core/tests/transaction_contract.rs',
+            'workspace':'crates/latexide-core/tests/transaction_workspace_contract.rs',
+            'ffi':'crates/latexide-ffi/src/lib.rs'})
+        with retained_directory(prefix='p02-role-scope-') as name:
+            binary=Path(name)/'INERT-NEVER-EXECUTED'
+            binary.write_bytes(b'INERT SELECTOR DATA; NOT RUST CODE; NEVER EXECUTED\n');binary.chmod(0o700)
+            def image(src,target):return {'src_path':str(ROOT/src),'target':target,'fresh':False,'binary':p02.binding(binary)}
+            core=image('crates/latexide-core/src/lib.rs','latexide_core');ids=['inert_core_method']
+            self.assertFalse(p02.selected(ROOT,core,ids))
+            self.assertFalse(p01._normal_p02_selected(ROOT,core,ids,True))
+            methods=p02.methods(ROOT)
+            for role,target in [('canonical','transaction_contract'),('workspace','transaction_workspace_contract')]:
+                current=image(p02.ROLES[role],target)
+                self.assertFalse(p01.partitioned_image(ROOT,current))
+                self.assertTrue(p01._normal_p02_selected(ROOT,current,methods[role]))
+                with self.assertRaisesRegex(ValueError,'partial/foreign P02 image selection'):
+                    p01._normal_p02_selected(ROOT,current,methods[role][:-1])
+            ffi=image(p02.ROLES['ffi'],'latexide_ffi')
+            self.assertTrue(p01._normal_p02_selected(ROOT,ffi,methods['ffi'],True))
+            for invalid in [methods['ffi'][:-1],methods['ffi']+[methods['ffi'][0]]]:
+                with self.assertRaisesRegex(ValueError,'partial/foreign P02 image selection'):
+                    p01._normal_p02_selected(ROOT,ffi,invalid,True)
+
 if __name__=='__main__':unittest.main()

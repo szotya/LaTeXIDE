@@ -376,7 +376,29 @@ enum CompiledDocumentCountControls {
         observe("source_preferences", ["default": "compiledDocument", "raw": 127, "lexical_plain": 6, "stored_modes": 3])
     }
 
+    private final class ExtractedPageFixture: PDFPage {
+        private let extracted: String
+        init(_ text: String) { extracted = text; super.init() }
+        override var string: String? { extracted }
+    }
+
     @MainActor static func testUnreadableTextAndInvalidPDF() async throws {
+        // A controlled PDFKit extraction boundary, not a rendered/scanned-PDF
+        // claim. Retain the supplied whitespace string before checking policy.
+        for whitespace in [" \n", "\t\r\n\u{a0}\u{2028}"] {
+            let document = PDFDocument()
+            document.insert(ExtractedPageFixture("VISIBLE"), at: 0)
+            document.insert(ExtractedPageFixture(whitespace), at: 1)
+            try require(document.pageCount == 2 && document.page(at: 1)?.string == whitespace,
+                        "PDFKit extraction-boundary fixture did not retain whitespace")
+            do {
+                _ = try CompiledDocumentCharacterCount(document: document)
+                throw Failure(description: "Whitespace-only page contributed to a precise mixed-document count")
+            } catch CompiledDocumentCountFailure.noText {}
+        }
+        let visible = PDFDocument(); visible.insert(ExtractedPageFixture(" A \n B \t"), at: 0)
+        try require(try CompiledDocumentCharacterCount(document: visible).excludingWhitespace == 2,
+                    "Visible text with surrounding whitespace must remain countable")
         try await withStore { store, root in
             let textless = pdf([""])
             try await arrive(store, root, "image", textless)
