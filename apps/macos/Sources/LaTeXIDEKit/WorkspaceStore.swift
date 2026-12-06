@@ -19,6 +19,20 @@ import Observation
     var buildLog = ""
     var pdf: URL?
     var pdfIsOld = false
+    var compiledDocumentArtifact: CompiledDocumentArtifact?
+    var compiledDocumentCountState: CompiledDocumentCountState = .noPDF
+    @ObservationIgnored var compiledDocumentWorkspace = UUID()
+    @ObservationIgnored var compiledDocumentRequest: CompiledDocumentRequest?
+    @ObservationIgnored var compiledDocumentFailedRequest: CompiledDocumentRequest?
+    @ObservationIgnored var compiledDocumentRetryCount = 0
+    @ObservationIgnored var compiledDocumentRequestIsStale = false
+    @ObservationIgnored var compiledDocumentLocallyStaleOperation: String?
+    @ObservationIgnored var compiledDocumentTask: Task<Void, Never>?
+    @ObservationIgnored var compiledDocumentLoader: Task<Result<CompiledDocumentArtifact, CompiledDocumentCountFailure>, Never>?
+    @ObservationIgnored var compiledDocumentLoadGeneration = UUID()
+    @ObservationIgnored var compiledDocumentPendingLoad: CompiledDocumentLoad?
+    // Internal fixture seam; public stores always use the retained-byte loader.
+    @ObservationIgnored var compiledDocumentLoadArtifact: @Sendable (CompiledDocumentRequest) throws -> CompiledDocumentArtifact = { try CompiledDocumentArtifact.load($0) }
     var sessionPath = ""
     var isComposing = false
     var presentedTabs: [EditorTabPresentation] = []
@@ -58,15 +72,20 @@ import Observation
     @ObservationIgnored private var navigationSerial = 0
     @ObservationIgnored private var consumedNavigationSerial = 0
     @ObservationIgnored private var reportedBuildState = ""
-    @ObservationIgnored private var lastPollKey = ""
-    @ObservationIgnored private var runtime: NativeRuntime?
+    @ObservationIgnored var lastPollKey = ""
+    @ObservationIgnored private(set) var runtime: NativeRuntime?
     @ObservationIgnored private var timer: Timer?
-    public init() {
-        timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in self?.poll() }
+    public convenience init() { self.init(automaticallyPoll: true) }
+    // Injected build-status fixtures own their observations. Public stores keep
+    // their normal timer; the underlying Runtime/Session is identical.
+    init(automaticallyPoll: Bool) {
+        if automaticallyPoll {
+            timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+                Task { @MainActor [weak self] in self?.poll() }
+            }
         }
     }
-    deinit { timer?.invalidate() }
+    deinit { timer?.invalidate(); compiledDocumentLoader?.cancel(); compiledDocumentTask?.cancel() }
     var hiddenTabCount: Int { presentedDocuments.filter { doc in !presentedTabs.contains(where: { $0.id == doc.id }) }.count }
     var projectNodes: [ProjectNode] { cachedProjectNodes }
     var errorCount: Int { diagnostics.filter { $0.severity == "error" }.count }
@@ -113,7 +132,7 @@ import Observation
             }
             runtime = candidate; root = url; files = all; cachedProjectNodes = ProjectNode.tree(files: all); selection = nil; text = ""; revision = 0; completionIndexStatus = nil
             tabs = []; retainedDocuments = []; editorStates = [:]; diagnostics = []; navigation = nil; navigationNotice = nil; lastPollKey = ""; reportedBuildState = ""
-            operation = nil; pdf = nil; buildState = ""; buildLog = ""; failure = nil
+            operation = nil; resetCompiledDocument(); buildState = ""; buildLog = ""; failure = nil
             if let compiler = Bundle.main.resourceURL?.appendingPathComponent("texlive/bin/universal-darwin/latexmk"), FileManager.default.fileExists(atPath: compiler.path) {
                 _ = try candidate.call("configure_compiler", ["compiler_path": compiler.path,
                     "cache_directory": url.appendingPathComponent(".latexide/texlive-cache").path,
@@ -238,6 +257,7 @@ import Observation
     }
     func edit(range: NSRange, replacement: String, composition: Bool = false) throws {
         guard let runtime, let selection else { return }
+        let previousRevision = revision
         let edit = try SourceEdit.make(text: text, range: range, replacement: replacement)
         let encoded = try JSONSerialization.jsonObject(with: JSONEncoder().encode(edit))
         let info: [String: Any]
@@ -255,8 +275,9 @@ import Observation
         let nextDirty = info["dirty"] as! Bool
         if dirty != nextDirty { dirty = nextDirty }
         if composition { isComposing = false }
-        let oldPDF = pdf != nil
-        if pdfIsOld != oldPDF { pdfIsOld = oldPDF }
+        // A no-op composition commit must still reach Core and close the
+        // transaction, but only a real revision change invalidates this build.
+        if revision != previousRevision { markCompiledDocumentStale() }
         try refreshInfo()
     }
     func beginComposition() -> Bool {
@@ -279,7 +300,12 @@ import Observation
     public func redo() { history("redo") }
     private func history(_ op: String) {
         guard !isComposing else { return }
-        perform { guard let runtime else { return }; let changed = try runtime.call(op); try load(changed["id"] as! String); try refreshInfo() }
+        perform {
+            guard let runtime else { return }
+            let changed = try runtime.call(op)
+            compiledDocumentHistoryChanged()
+            try load(changed["id"] as! String); try refreshInfo()
+        }
     }
     public func build() {
         guard !isComposing else { return }
@@ -287,7 +313,7 @@ import Observation
         perform {
             guard let runtime else { return }
             operation = try runtime.call("request_build", ["main_file": mainFile])["id"] as? String
-            buildState = "queued"; pdfIsOld = pdf != nil; bottomPanel = .output; lastPollKey = ""
+            buildState = "queued"; beginCompiledDocumentBuild(); bottomPanel = .output; lastPollKey = ""
         }
     }
     func cancel() { perform { if let runtime, let operation { _ = try runtime.call("cancel_build", ["id": operation]) } } }
@@ -296,30 +322,28 @@ import Observation
         let config: [String: Any] = ["mcpServers": ["latexide": ["command": executable.path, "args": ["--session", sessionPath]]]]
         perform { let data = try JSONSerialization.data(withJSONObject: config, options: [.prettyPrinted, .sortedKeys]); NSPasteboard.general.clearContents(); NSPasteboard.general.setString(String(decoding: data, as: UTF8.self), forType: .string); message = "MCP-konfiguráció a vágólapon · csak ehhez a nyitott munkamenethez" }
     }
-    private func poll() {
+    func poll() {
         guard let runtime else { return }
         do {
             try refreshInfo()
             if let operation {
                 let key = operation + "|" + reportedBuildState + "|" + retainedDocuments.map { "\($0.id):\($0.revision):\($0.dirty)" }.joined(separator: "|")
-                if key == lastPollKey && !building { return }
+                // Cached Runtime freshness can change for an unopened input
+                // without changing this editor/build key. Always observe the
+                // retained operation; identical artifact bytes are reused below.
                 lastPollKey = key
                 let status = try runtime.call("get_operation", ["id": operation])
                 let nextState = status["state"] as? String ?? "", nextLog = status["log"] as? String ?? ""
                 if buildState != nextState { buildState = nextState }; if buildLog != nextLog { buildLog = nextLog }
                 let nextDiagnostics = (status["diagnostics"] as? [[String: Any]] ?? []).enumerated().map { CompilerDiagnostic(index: $0.offset, data: $0.element) }
                 if diagnostics != nextDiagnostics { diagnostics = nextDiagnostics }
-                if buildState == "succeeded", let path = status["pdf_path"] as? String {
-                    let next = URL(fileURLWithPath: path); if pdf != next { pdf = next }
-                }
-                let old = pdf != nil && (buildState != "succeeded" || status["stale"] as? Bool == true)
-                if pdfIsOld != old { pdfIsOld = old }
+                receiveCompiledDocumentBuildStatus(status)
             }
-        } catch { failure = error.localizedDescription }
+        } catch { failure = error.localizedDescription; compiledDocumentObservationFailed() }
     }
     public func requestTermination() -> Bool {
         guard confirmLeavingWorkspace() else { return false }
-        timer?.invalidate(); timer = nil; self.runtime = nil
+        cancelCompiledDocumentLoad(); timer?.invalidate(); timer = nil; self.runtime = nil
         return true
     }
     private var hasUnsavedChanges: Bool {

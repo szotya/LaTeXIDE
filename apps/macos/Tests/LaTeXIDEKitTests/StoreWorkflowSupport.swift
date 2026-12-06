@@ -121,7 +121,7 @@ final class StoreWorkflowTrace {
                     "Wrong lexical body result at \(step)")
         if let issue { try storeWorkflowRequire(body.issues.contains(issue), "Missing lexical refusal issue at \(step)") }
         if bodyStatus != .complete {
-            try storeWorkflowRequire(body.characterCount == nil && body.displayText == (bodyStatus == .partial ? "Szövegtörzs: részleges" : "Szövegtörzs: nem támogatott"),
+            try storeWorkflowRequire(body.characterCount == nil && body.displayText == (bodyStatus == .partial ? "Forrásbecslés: részleges" : "Forrásbecslés: nem támogatott"),
                         "Unsupported input exposed a precise-looking body count at \(step)")
         }
         trace.capture(step, store, raw, body)

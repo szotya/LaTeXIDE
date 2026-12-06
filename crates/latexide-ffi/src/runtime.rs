@@ -2,7 +2,7 @@ use latexide_build::{Backend, BuildRequest, BuildSupervisor, Engine};
 use latexide_core::{CoreError, DocumentSnapshot, Workspace};
 use latexide_protocol::{READ_CHUNK_BYTES, Reply, Request};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, path::PathBuf, time::Duration};
+use std::{collections::{BTreeMap, VecDeque}, path::PathBuf, time::Duration};
 
 #[path = "runtime_transactions.rs"]
 pub(crate) mod transactions;
@@ -30,6 +30,9 @@ pub(crate) mod command_observation;
 #[path = "runtime_history_command.rs"]
 pub(crate) mod history_command;
 
+#[path = "runtime_build_inputs.rs"]
+mod build_inputs;
+
 struct CompilerSettings {
     path: PathBuf,
     cache: PathBuf,
@@ -43,6 +46,11 @@ pub struct Runtime {
     compiler: Option<CompilerSettings>,
     supervisor: BuildSupervisor,
     build_revisions: BTreeMap<String, Vec<(String, u64)>>,
+    build_inputs: BTreeMap<String, build_inputs::BuildInputs>,
+    build_order: VecDeque<String>,
+    retired_build_inputs: Vec<build_inputs::RetiredInputs>,
+    retirement_queue: build_inputs::RetirementQueue,
+    #[cfg(test)] test_pause_build_observer:bool,
     composition: Option<String>,
 }
 
@@ -68,7 +76,52 @@ impl Runtime {
             compiler: None,
             supervisor: BuildSupervisor::new(),
             build_revisions: BTreeMap::new(),
+            build_inputs: BTreeMap::new(),
+            build_order: VecDeque::new(),
+            retired_build_inputs: Vec::new(),
+            retirement_queue: build_inputs::RetirementQueue::new(),
+            #[cfg(test)] test_pause_build_observer:false,
             composition: None,
+        }
+    }
+
+    // Both shared entrypoints release their original guard before handing off
+    // bounded retirement. The owned cleanup thread performs every observer join.
+    pub(crate) fn dispatch_locked(mut runtime:std::sync::MutexGuard<'_,Self>,request:Request,origin:&str)->Reply {
+        let reply=runtime.dispatch(request,origin);
+        let retired=std::mem::take(&mut runtime.retired_build_inputs);
+        let cleanup=runtime.retirement_queue.sender();
+        drop(runtime);
+        for input in retired {cleanup.enqueue(input);}
+        reply
+    }
+
+    fn reserve_build_retirement(&self)->Result<Option<build_inputs::RetirementPermit>,CoreError> {
+        if self.build_order.len()>=8 {self.retirement_queue.reserve().map(Some)} else {Ok(None)}
+    }
+    fn remember_build(&mut self,id:String,mut inputs:build_inputs::BuildInputs,sources:Vec<(String,u64)>,reservation:Option<build_inputs::RetirementPermit>)->Result<Option<build_inputs::RetiredInputs>,CoreError> {
+        if self.build_inputs.contains_key(&id) || (self.build_order.len()>=8 && reservation.is_none()) {
+            return Err(CoreError::new("build_cleanup_unavailable","Build input retirement was not reserved"));
+        }
+        inputs.bind(&id)?;
+        self.build_revisions.insert(id.clone(),sources);
+        self.build_inputs.insert(id.clone(),inputs);self.build_order.push_back(id);
+        if self.build_order.len()>8 {
+            let old=self.build_order.pop_front().expect("FIFO admission");
+            self.build_revisions.remove(&old);
+            let input=self.build_inputs.remove(&old).expect("owned FIFO input");
+            return Ok(Some(build_inputs::RetiredInputs::new(input,reservation.expect("reserved retirement"))));
+        }
+        Ok(None)
+    }
+
+    fn register_started_build(&mut self,id:String,inputs:build_inputs::BuildInputs,sources:Vec<(String,u64)>,retirement:Option<build_inputs::RetirementPermit>)->Result<(),CoreError> {
+        match self.remember_build(id.clone(),inputs,sources,retirement) {
+            Ok(retired)=>{
+                self.retired_build_inputs.extend(retired);
+                self.supervisor.finish_registration(&id,true)
+            }
+            Err(error)=>{self.supervisor.finish_registration(&id,false)?;Err(error)}
         }
     }
 
@@ -78,7 +131,8 @@ impl Runtime {
         })?;
         let current = self.workspace.document_infos();
         let sources = self.build_revisions.get(id);
-        let stale = current.iter().any(|document| document.dirty)
+        let stale = self.build_inputs.get(id).is_none_or(|inputs| inputs.stale(&self.workspace,id))
+            || current.iter().any(|document| document.dirty)
             || sources.is_some_and(|sources| {
                 sources.iter().any(|(id, revision)| {
                     !current
@@ -371,7 +425,15 @@ impl Runtime {
                 let compiler = self.compiler.as_ref().ok_or_else(|| {
                     CoreError::new("compiler_not_configured", "Nincs beállított fordító.")
                 })?;
-                let id = self.supervisor.start(BuildRequest {
+                // Bind a conservative superset of every project-local compiler
+                // input, including unopened chapters and binary assets. A later
+                // MCP Save must not requalify an older completed PDF.
+                let retirement=self.reserve_build_retirement()?;
+                let (inputs,admission)=build_inputs::BuildInputs::prepare(&self.workspace,compiler,&main_file);
+                let terminal_stop=inputs.terminal_stop_flag();
+                #[cfg(test)] let mut inputs=inputs;
+                #[cfg(test)] {inputs.pause_on_bind=self.test_pause_build_observer;}
+                let id = self.supervisor.start_with_preflight_and_terminal(BuildRequest {
                     root: self.workspace.root().to_owned(),
                     main_file,
                     compiler_path: compiler.path.clone(),
@@ -379,17 +441,11 @@ impl Runtime {
                     output_directory: compiler.output.clone(),
                     timeout: compiler.timeout,
                     backend: compiler.backend,
+                },move |cancel,source,deadline|admission.wait(cancel,source,deadline),move |usable_pdf| {
+                    if !usable_pdf {terminal_stop.store(true,std::sync::atomic::Ordering::Release);}
                 })?;
-                self.build_revisions.insert(
-                    id.clone(),
-                    sources
-                        .into_iter()
-                        .map(|document| (document.id, document.revision))
-                        .collect(),
-                );
-                while self.build_revisions.len() > 8 {
-                    self.build_revisions.pop_first();
-                }
+                let sources=sources.into_iter().map(|document|(document.id,document.revision)).collect();
+                self.register_started_build(id.clone(),inputs,sources,retirement)?;
                 Ok(json!({"id":id}))
             }
             Request::CancelBuild { id } => {

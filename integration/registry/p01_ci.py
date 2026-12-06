@@ -301,6 +301,7 @@ def phase_binding(record, name, image, context, scratch, nonce):
 FFI_NORMAL_VARIANT = "p01-ffi-normal-partitions-v1"
 FFI_NORMAL_GROUP_SIZE = 16
 SECURITY_NORMAL_VARIANT = "p01-security-normal-partitions-v1"
+CORE_NORMAL_VARIANT = "p01-core-normal-partitions-v1"
 
 def _partition_main_module():
     spec=importlib.util.spec_from_file_location("p01_partition_main",Path(__file__).with_name("p00_main_fixture.py"))
@@ -313,12 +314,26 @@ def security_partitioned_image(root, image):
     return (image["target"] == "security_policy_contract" and
             Path(image["src_path"]).resolve() == Path(root).resolve()/"crates/latexide-core/tests/security_policy_contract.rs")
 
+def core_partitioned_image(root, image):
+    return (image["target"] == "latexide_core" and
+            Path(image["src_path"]).resolve() == Path(root).resolve()/"crates/latexide-core/src/lib.rs")
+
+def p18_partition_role(root, image):
+    if security_partitioned_image(root, image): return "security-policy"
+    if core_partitioned_image(root, image): return "core-unit"
+    return None
+
+def p18_partition_family(root, image):
+    role = p18_partition_role(root, image)
+    return {"security-policy": "security-p18", "core-unit": "core-p18"}.get(role)
+
 def partitioned_image(root, image):
-    return ffi_partitioned_image(root, image) or security_partitioned_image(root, image)
+    return ffi_partitioned_image(root, image) or p18_partition_role(root, image) is not None
 
 def partition_variant(root, image):
     require(partitioned_image(root, image), "Unknown partition image role")
-    return SECURITY_NORMAL_VARIANT if security_partitioned_image(root, image) else FFI_NORMAL_VARIANT
+    return (CORE_NORMAL_VARIANT if core_partitioned_image(root, image) else
+            SECURITY_NORMAL_VARIANT if security_partitioned_image(root, image) else FFI_NORMAL_VARIANT)
 
 def normal_phase_index(name):
     match=re.fullmatch(r"normal-(0|[1-9][0-9]*)(?:-p([0-9]{3}))?",name)
@@ -339,15 +354,16 @@ def ffi_partition_plan(root, image, discovered, index):
         methods=sorted(methods)
         require(methods and set(methods).issubset(wanted) and not claimed.intersection(methods),"Missing/overlapping FFI family")
         claimed.update(methods);groups.append({"family":label,"methods":methods})
-    if security_partitioned_image(root, image):
+    if p18_partition_role(root, image) is not None:
         # The unchanged P18 reader admits the complete phase2/phase3 pair for
         # one actual image/child. Keep that pair in a dedicated exact group.
-        tex=sorted(_p18_module().IMAGE_METHODS["security-policy"]["methods"].values())
+        role = p18_partition_role(root, image)
+        tex=sorted(_p18_module().IMAGE_METHODS[role]["methods"].values())
         if set(tex).intersection(wanted):
-            family("security-p18", tex)
+            family(p18_partition_family(root, image), tex)
         rest=sorted(set(wanted)-claimed)
         for offset in range(0, len(rest), FFI_NORMAL_GROUP_SIZE):
-            family("security-methods-"+str(offset//FFI_NORMAL_GROUP_SIZE), rest[offset:offset+FFI_NORMAL_GROUP_SIZE])
+            family(("core-methods-" if role == "core-unit" else "security-methods-")+str(offset//FFI_NORMAL_GROUP_SIZE), rest[offset:offset+FFI_NORMAL_GROUP_SIZE])
         require(groups and len(groups)<1000 and claimed==set(wanted), "Incomplete security plan")
         for number, group in enumerate(groups):
             group["phase"]="normal-"+str(index)+"-p"+f"{number:03}"
@@ -395,8 +411,8 @@ def ffi_partition_header(root, image, context, nonce, driver_pid):
 
 def ffi_partition_process_admission(root, record, image, plan, header, context):
     require(same(record.get("partition_binding"),{**header,**plan}),"FFI partition source/image/compile/parent/nonce binding changed")
-    if security_partitioned_image(root, image):
-        require(header["variant"]==SECURITY_NORMAL_VARIANT and "p00_process" not in record,
+    if p18_partition_role(root, image) is not None:
+        require(header["variant"]==partition_variant(root,image) and "p00_process" not in record,
                 "Security child cannot impersonate Main6 image admission")
         require(type(record.get("parent_pid")) is int and record["parent_pid"]==header["driver_pid"] and
                 type(record.get("child_pid")) is int and record["child_pid"]>0,
@@ -509,7 +525,9 @@ def _p18_outputs(env, raw, ids, images, context, execution=None, *, cargo=False,
             env["LATEXIDE_P18_VERIFICATION_RUN_ID"] == context["verification_run_id"],
             "P18 source/run context changed")
     if fixture_only:
-        require(not cargo and set(p18.image_roles(context["cwd"],images,binding))=={"security-policy"},
+        role = p18_partition_role(Path(context["cwd"]),images[0]) if len(images)==1 else None
+        require(not cargo and role is not None and
+                set(p18.image_roles(context["cwd"],images,binding))=={role},
                 "Unknown P18 fixture-only image role")
         known={method for spec in p18.IMAGE_METHODS.values() for method in spec["methods"].values()}
         require(not set(ids).intersection(known), "Required TeX method cannot use fixture-only admission")
@@ -627,19 +645,19 @@ def normal_observation(images, discoveries, records, scratch, nonce, context, p1
             require(error_field not in record,
                     f"P01 {name} {error_field}: {record.get(error_field)!r}")
         if ffi_child is not None:
-            if ffi_child["family"]!="security-p18":
+            if ffi_child["family"]!=p18_partition_family(Path(context["cwd"]),image):
                 require(not re.search(r"P18_PHASE[23]_TEX_(?:ARTIFACTS|IDENTITY)=",raw),"Unbound P18 output in FFI partition")
             if ffi_child["family"]!="main6":require(not re.search(r"P00_MAIN_(?:PARENT|SOURCE|FIXTURE|DONE|ORACLE) ",raw),"Main6 marker outside its partition")
             if ffi_child["family"]!="p02":require(not re.search(r"P02_(?:RUNTIME|WORKSPACE)_FIXTURE ",raw),"P02 marker outside its partition")
             if ffi_child["family"]!="f05":require("PR68_CASE\t" not in raw,"F05 marker outside its partition")
         namespace = None
-        if p18 is not None and (ffi_child is None or security_partitioned_image(Path(context["cwd"]),image)):
+        if p18 is not None and (ffi_child is None or p18_partition_role(Path(context["cwd"]),image) is not None):
             retained = record.get("p18_namespace", {})
             namespace = _p18_namespace(scratch, name, image, context, nonce,
                                        expected_command, p18, driver_pid=retained.get("driver_pid"))
             namespace["outputs"] = _p18_outputs(namespace["environment"], text(record["log"]["path"]),
                 selected_ids, [image], context, record, driver_pid=namespace["driver_pid"],
-                fixture_only=ffi_child is not None and ffi_child["family"]!="security-p18")
+                fixture_only=ffi_child is not None and ffi_child["family"]!=p18_partition_family(Path(context["cwd"]),image))
             require(same(record.get("p18_namespace"), namespace), "P18 normal namespace/proof changed")
             require(same(read(Path(scratch) / (name + ".json")), record), "P18 normal execution record changed")
         else:
@@ -864,7 +882,7 @@ def _normal_final(proof):
     """Rebind sealed observations after other source/artifact/parent reads."""
     for index, row in enumerate(proof["normal_observations"]):
         require(same(row["binary"], binding(row["binary"]["path"])), "Late normal image changed")
-        if row.get("variant") in (FFI_NORMAL_VARIANT,SECURITY_NORMAL_VARIANT):
+        if row.get("variant") in (FFI_NORMAL_VARIANT,SECURITY_NORMAL_VARIANT,CORE_NORMAL_VARIANT):
             _,observed=ffi_partition_observation(Path(proof["context"]["cwd"]),proof["images"][index],proof["discovery"][index],proof["normal"][index],index,
                 Path(proof["scratch"]),proof["driver_nonce"],proof["context"],proof["p18"])
             require(same(row,observed),"Late FFI partition observation changed");continue
@@ -1019,7 +1037,7 @@ def qualify(root, record, expected_argv, run_id, source_sha256, target, proof_pa
         if name.startswith("normal-"):
             pair=discovery[normal_phase_index(name)]
             ids=normal_ids if normal_ids is not None else parse_discovery(text(pair["all"]["log"]["path"]))
-        if p18 is not None and name.startswith("normal-") and (partition_binding is None or security_partitioned_image(root,bound_image)):
+        if p18 is not None and name.startswith("normal-") and (partition_binding is None or p18_partition_role(root,bound_image) is not None):
             namespace = _p18_namespace(scratch, name, bound_image, context, nonce, argv, p18, create=True)
             invocation_env.update(namespace["environment"])
         f05_namespace = None
@@ -1050,7 +1068,7 @@ def qualify(root, record, expected_argv, run_id, source_sha256, target, proof_pa
                 namespace["outputs"] = _p18_outputs(namespace["environment"], text(result["log"]["path"]),
                     ids,
                     [bound_image], context, result, driver_pid=namespace["driver_pid"],
-                    fixture_only=partition_binding is not None and partition_binding["family"]!="security-p18")
+                    fixture_only=partition_binding is not None and partition_binding["family"]!=p18_partition_family(root,bound_image))
             except (OSError, ValueError) as error:
                 result["p18_namespace_error"] = str(error)
             result["p18_namespace"] = namespace
@@ -1575,7 +1593,7 @@ def main():
 
 
 F05_PATHS = ('crates/latexide-core/src/workspace.rs', 'crates/latexide-core/src/services/recovery/runtime_binding.rs', 'crates/latexide-core/src/services/recovery/ffi_runtime_tests.rs', 'crates/latexide-core/src/services/recovery/runtime_delta.rs', 'crates/latexide-core/src/services/recovery/review_followup_tests.rs', 'crates/latexide-ffi/src/runtime.rs', 'crates/latexide-core/src/services/recovery/pr68_runtime_tests.rs')
-F05_SOURCE_PINS = {'crates/latexide-core/src/workspace.rs': {'sha256': '5051f10836ef80804ca935fb1ed716d0a26ab0951c2dc0394238c0b6f15538f7', 'bytes': 33620, 'mode': 420}, 'crates/latexide-core/src/services/recovery/runtime_binding.rs': {'sha256': '7df61324995d08e70c398bbb733033668c2fef3310f8f21660f26fa08b1aa01f', 'bytes': 35641, 'mode': 420}, 'crates/latexide-core/src/services/recovery/ffi_runtime_tests.rs': {'sha256': '9a199bb837ecb7dc158268f119f2c896c5192e9d1c75d72e34d68afbc5528a63', 'bytes': 4267, 'mode': 420}, 'crates/latexide-core/src/services/recovery/runtime_delta.rs': {'sha256': 'f69383c812bde8f4c475d7476edbf0bf65133d7cdd8488fc1d1c6d98508fbbd2', 'bytes': 24112, 'mode': 420}, 'crates/latexide-core/src/services/recovery/review_followup_tests.rs': {'sha256': 'da03dfc7fc3ee756822fba929cef3da68f6f90c7e8138b9f48e3e6f5e0423f9b', 'bytes': 22944, 'mode': 420}, 'crates/latexide-ffi/src/runtime.rs': {'sha256': '181cc5fb0270bfbc75b3ba91b6229a4d444caac3d8738637b87b707af488b241', 'bytes': 16876, 'mode': 420}, 'crates/latexide-core/src/services/recovery/pr68_runtime_tests.rs': {'sha256': 'bdce3dfa5fa70cdc87fea1f7a3feab4fe1490c7f04daa11f9e2193774f1c4b9c', 'bytes': 40761, 'mode': 420}}
+F05_SOURCE_PINS = {'crates/latexide-core/src/workspace.rs': {'sha256': '5051f10836ef80804ca935fb1ed716d0a26ab0951c2dc0394238c0b6f15538f7', 'bytes': 33620, 'mode': 420}, 'crates/latexide-core/src/services/recovery/runtime_binding.rs': {'sha256': '7df61324995d08e70c398bbb733033668c2fef3310f8f21660f26fa08b1aa01f', 'bytes': 35641, 'mode': 420}, 'crates/latexide-core/src/services/recovery/ffi_runtime_tests.rs': {'sha256': '9a199bb837ecb7dc158268f119f2c896c5192e9d1c75d72e34d68afbc5528a63', 'bytes': 4267, 'mode': 420}, 'crates/latexide-core/src/services/recovery/runtime_delta.rs': {'sha256': 'f69383c812bde8f4c475d7476edbf0bf65133d7cdd8488fc1d1c6d98508fbbd2', 'bytes': 24112, 'mode': 420}, 'crates/latexide-core/src/services/recovery/review_followup_tests.rs': {'sha256': 'da03dfc7fc3ee756822fba929cef3da68f6f90c7e8138b9f48e3e6f5e0423f9b', 'bytes': 22944, 'mode': 420}, 'crates/latexide-ffi/src/runtime.rs': {'sha256': 'dc7dff5da25bcf0ef4bffa204e94a945a55e21031540387d0fedef6ef050c3ff', 'bytes': 20462, 'mode': 420}, 'crates/latexide-core/src/services/recovery/pr68_runtime_tests.rs': {'sha256': 'bdce3dfa5fa70cdc87fea1f7a3feab4fe1490c7f04daa11f9e2193774f1c4b9c', 'bytes': 40761, 'mode': 420}}
 
 
 F05_ENV = ("P00_PR68_TASK_ROOT", "P00_PR68_ROOT", "P00_PR68_NONCE")

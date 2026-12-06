@@ -25,15 +25,20 @@ import SwiftUI
             }
             Spacer(minLength: 8)
             if let selected = store.presentedDocuments.first(where: { $0.id == store.selection }), selected.origin == "agent" { Label("Agent", systemImage: "sparkle").foregroundStyle(theme.ui("accent")) }
+            if preferences.showSourceCharacterCount && preferences.characterCountMode == .compiledDocument {
+                let count = store.compiledDocumentCountPresentation
+                Text(count.displayText).monospacedDigit().lineLimit(1)
+                    .help(count.explanation).accessibilityIdentifier("compiled-document-character-count")
+            }
             if store.selection != nil {
                 if preferences.characterCountMode == .source {
                     if let count = SourceCharacterCountPresentation(preferences: preferences, cache: sourceCounts).count(in: store.text) {
-                        Text("Karakter: \(count.includingWhitespace) · whitespace nélkül: \(count.excludingWhitespace)")
+                        Text("Forrás (nyers): \(count.includingWhitespace) · whitespace nélkül: \(count.excludingWhitespace)")
                             .monospacedDigit().lineLimit(1)
                             .help("Az aktív teljes forrás karakterei; a második szám szóköz, tab és sortörés nélkül. A LaTeX-parancsok és megjegyzések is beleszámítanak.")
                             .accessibilityIdentifier("source-character-count")
                     }
-                } else if preferences.showSourceCharacterCount {
+                } else if preferences.characterCountMode == .latexBody && preferences.showSourceCharacterCount {
                     let count = bodyCounts.value(in: store.text, revision: store.revision, mode: .latexBody) {
                         LatexBodyCharacterCount(store.text)
                     }

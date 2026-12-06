@@ -104,7 +104,7 @@ pub unsafe extern "C" fn latexide_dispatch(
         };
         let handle = unsafe { &*runtime };
         match handle.state.lock() {
-            Ok(mut state) => state.dispatch(request, "user"),
+            Ok(state) => Runtime::dispatch_locked(state,request,"user"),
             Err(_) => Reply::failure(CoreError::new(
                 "runtime_unavailable",
                 "A dokumentummotor nem érhető el.",
