@@ -17,6 +17,9 @@ mod capture;
 pub use self::capture::CapturedSaveBaselines;
 #[path = "workspace_analysis_capture.rs"]
 mod analysis;
+#[path = "workspace_document_close.rs"]
+mod document_close;
+pub(crate) use self::document_close::SOURCE_MEMORY_BYTES;
 pub(crate) const HISTORY_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) const HISTORY_ENTRIES: usize = 256;
 
@@ -52,6 +55,8 @@ pub struct FileEntry {
 pub struct Workspace {
     root: PathBuf,
     documents: BTreeMap<String, Document>,
+    closed_documents: BTreeMap<String, Document>,
+    fresh_revision_floor: u64,
     undo: VecDeque<HistoryEntry>,
     redo: Vec<HistoryEntry>,
     next_transaction: u64,
@@ -76,6 +81,8 @@ impl Workspace {
         Ok(Self {
             root,
             documents: BTreeMap::new(),
+            closed_documents: BTreeMap::new(),
+            fresh_revision_floor: 1,
             undo: VecDeque::new(),
             redo: Vec::new(),
             next_transaction: 1,
@@ -134,6 +141,21 @@ impl Workspace {
         };
         workspace.recovery = Some(recovery);
         if let Some(mut state) = state {
+            // Legacy checkpoints predate the constant-size close high-water.
+            // Their selected durable sequence is already monotonic across every
+            // acknowledged mutation, so it safely seeds a later fresh load.
+            let recovered_floor = workspace
+                .recovery_status()
+                .sequence
+                .checked_add(1)
+                .filter(|floor| *floor != u64::MAX)
+                .ok_or_else(|| {
+                    CoreError::new(
+                        "recovery_corrupt",
+                        "Recovery sequence cannot seed a usable fresh document revision",
+                    )
+                })?;
+            state.fresh_revision_floor = state.fresh_revision_floor.max(recovered_floor);
             let pending = state.pending_save.take();
             if let Some(id) = pending.as_ref() {
                 let d = state.documents.get_mut(id).ok_or_else(|| {
@@ -172,6 +194,8 @@ impl Workspace {
     fn recovery_state(&self, pending_save: Option<String>) -> crate::runtime_recovery::State {
         crate::runtime_recovery::State {
             documents: self.documents.clone(),
+            closed_documents: self.closed_documents.clone(),
+            fresh_revision_floor: self.fresh_revision_floor,
             undo: self.undo.clone(),
             redo: self.redo.clone(),
             next_transaction: self.next_transaction,
@@ -180,6 +204,8 @@ impl Workspace {
     }
     fn restore_state(&mut self, s: crate::runtime_recovery::State) {
         self.documents = s.documents;
+        self.closed_documents = s.closed_documents;
+        self.fresh_revision_floor = s.fresh_revision_floor;
         self.undo = s.undo;
         self.redo = s.redo;
         self.next_transaction = s.next_transaction;
@@ -368,8 +394,16 @@ impl Workspace {
             .ok_or_else(|| CoreError::new("invalid_path", "A fájlnév nem UTF-8."))?
             .replace('\\', "/");
         validate_document_name(&id)?;
+        let reopened = self.closed_documents.contains_key(&id);
+        if reopened {
+            if self.documents.len() >= MAX_OPEN_DOCUMENTS {
+                return Err(CoreError::new("document_limit", "Legfeljebb 10 szövegfájl lehet nyitva."));
+            }
+            let document = self.closed_documents.remove(&id).expect("closed target");
+            self.documents.insert(id.clone(), document);
+        }
         if let Some(document) = self.documents.get_mut(&id) {
-            let mut adopted=false;
+            let mut adopted=reopened;
             // Explicit reopen may adopt a replaced file's identity, but only
             // when its exact physical bytes still equal the saved baseline.
             // Dirty text, revision, origin and undo/redo are never reset.
@@ -402,7 +436,11 @@ impl Workspace {
             ));
         }
         let bytes = fs::read(&path)?;
-        let document = Document::load(id.clone(), path, bytes)?;
+        let mut document = Document::load(id.clone(), path, bytes)?;
+        // A released document is a new incarnation even when its path is the
+        // same. Never let a pre-close expected_revision bind to new disk bytes.
+        document.revision = self.fresh_revision_floor;
+        self.check_source_budget(&[(&id, &document.text, &document.saved_text)])?;
         let snapshot = document.snapshot();
         self.documents.insert(id, document);
         Ok((snapshot,true))
@@ -469,6 +507,8 @@ impl Workspace {
         if group_bytes > HISTORY_BYTES {
             return Err(CoreError::new("history_limit", "Group exceeds the existing history budget"));
         }
+        self.check_source_budget(&prepared.iter().map(|(id, _, text, _)|
+            (id.as_str(), text.as_str(), self.documents[id].saved_text.as_str())).collect::<Vec<_>>())?;
         if prepared.iter().all(|(_, _, _, patches)| patches.is_empty()) {
             return Ok(prepared.iter().map(|(id, _, _, _)| self.documents[id].info()).collect());
         }
@@ -504,6 +544,7 @@ impl Workspace {
                 bytes -= self.undo.pop_front().expect("group row exists").bytes();
             }
         }
+        self.prune_closed_documents();
     }
     fn apply_edits_memory(
         &mut self,
@@ -514,7 +555,7 @@ impl Workspace {
     ) -> Result<DocumentInfo> {
         let document = self
             .documents
-            .get_mut(id)
+            .get(id)
             .ok_or_else(|| CoreError::new("document_not_open", "A dokumentum nincs megnyitva."))?;
         if document.revision != expected_revision {
             return Err(CoreError::new(
@@ -526,10 +567,16 @@ impl Workspace {
         if patches.is_empty() {
             return Ok(document.info());
         }
+        self.check_source_budget(&[(id, &text, &document.saved_text)])?;
+        let next_revision = document.revision.checked_add(1)
+            .ok_or_else(|| CoreError::new("revision_conflict", "Revision exhausted"))?;
         let transaction_id = self.next_transaction;
-        self.next_transaction += 1;
+        let next_transaction = transaction_id.checked_add(1)
+            .ok_or_else(|| CoreError::new("history_limit", "Transaction sequence exhausted"))?;
+        let document = self.documents.get_mut(id).expect("validated edit target");
+        self.next_transaction = next_transaction;
         document.text = text;
-        document.revision += 1;
+        document.revision = next_revision;
         document.last_origin = origin.into();
         document.transaction_id = transaction_id;
         let snapshot = document.info();
@@ -596,7 +643,7 @@ impl Workspace {
         let mut prepared = Vec::with_capacity(group.len());
         for entry in &group {
             if !seen.insert(entry.document_id.clone()) { return Err(CoreError::new("history_invalid", "Repeated document in group")); }
-            let document = self.documents.get(&entry.document_id)
+            let document = self.documents.get(&entry.document_id).or_else(|| self.closed_documents.get(&entry.document_id))
                 .ok_or_else(|| CoreError::new("history_invalid", "History document is not open"))?;
             let revision = document.revision.checked_add(1)
                 .ok_or_else(|| CoreError::new("revision_conflict", "Revision exhausted"))?;
@@ -620,6 +667,18 @@ impl Workspace {
             while !entry.origin.is_char_boundary(end) { end -= 1; }
             let origin = format!("{prefix}{}", &entry.origin[..end]);
             prepared.push((entry.document_id.clone(), text, revision, origin));
+        }
+        let reopening = prepared.iter().filter(|(id, _, _, _)| self.closed_documents.contains_key(id)).count();
+        if self.documents.len() + reopening > MAX_OPEN_DOCUMENTS {
+            return Err(CoreError::new("document_limit", "A visszavonáshoz előbb zárj be egy mentett fájlt."));
+        }
+        self.check_source_budget(&prepared.iter().map(|(id, text, _, _)| {
+            let d = self.documents.get(id).or_else(|| self.closed_documents.get(id)).expect("history target");
+            (id.as_str(), text.as_str(), d.saved_text.as_str())
+        }).collect::<Vec<_>>())?;
+        // Admission and all history/encoding/quota validation precede mutation.
+        for (id, _, _, _) in &prepared {
+            if let Some(document) = self.closed_documents.remove(id) { self.documents.insert(id.clone(), document); }
         }
         for (id, text, revision, origin) in prepared {
             let document = self.documents.get_mut(&id).expect("history target prevalidated");

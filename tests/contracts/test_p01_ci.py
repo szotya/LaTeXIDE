@@ -321,7 +321,10 @@ class F05Model(Model):
         case=base/'r18';state=case/'project/.latexide/recovery'/('cohort-'+'d'*32)
         state.mkdir(parents=True);(case/'own-outside-state.bin').write_bytes(b'own inert state')
         (state/'runtime-state.bin').symlink_to(case/'own-outside-state.bin')
-        return ''.join('PR68_CASE\t'+env['P00_PR68_NONCE']+'\t'+case+'\n' for case in self.a.F05_CASE_IDS)
+        raw = ''.join('PR68_CASE\t'+env['P00_PR68_NONCE']+'\t'+case+'\n' for case in self.a.F05_CASE_IDS)
+        if 'BUG274_COMPAT_NONCE' in env:
+            raw += ''.join('BUG274_COMPAT_START\ttask=BUG274-DIRECT-EDIT-GUARD-20261204-73b2d8a4\tcase=r%d\tnonce=%s\tpid=12345\nBUG274_COMPAT_RESULT\tcase=R%d\tstatus=PASS\nBUG274_COMPAT_CLEANUP\ttask=BUG274-DIRECT-EDIT-GUARD-20261204-73b2d8a4\tpath=%s/r%d-%s\tstatus=PASS\n' % (i, env['BUG274_COMPAT_NONCE'], i, env['BUG274_COMPAT_ROOT'], i, env['BUG274_COMPAT_NONCE']) for i in range(1,7))
+        return raw
 
     def execute(self,name,argv,cwd,log,timeout,env=None):
         if name=='rust-workspace':
@@ -1637,3 +1640,56 @@ class P02SourceRoleScopeTests(unittest.TestCase):
                     p01._normal_p02_selected(ROOT,ffi,invalid,True)
 
 if __name__=='__main__':unittest.main()
+
+
+class Core5CurrentAdmissionTests(unittest.TestCase):
+    def setUp(self):
+        self.a = module("p01_ci")
+        self.base = Path(tempfile.mkdtemp(prefix="core5-inert-", dir=fixture_parent())).resolve()
+        self.base.chmod(0o700)
+        (self.base / "core5").mkdir(mode=0o700)
+        self.nonce = "a" * 64
+        # Model only the Windows inert permission boundary; keep Mac stat real.
+        self.core5_mode = 0o700
+        if os.name == "nt":
+            actual_mode = self.a._mode
+            source_modes = {(ROOT / name).resolve(): row["mode"]
+                            for name, row in self.a.F05_SOURCE_PINS.items()}
+            core5 = self.base / "core5"
+            def fixture_mode(path):
+                path = Path(path)
+                if path.is_symlink():
+                    return actual_mode(path)
+                canonical = path.resolve(strict=False)
+                if canonical in source_modes:
+                    return source_modes[canonical]
+                if canonical == core5:
+                    return self.core5_mode
+                if canonical == self.base:
+                    return 0o700
+                return actual_mode(path)
+            self.enterContext(patch.object(self.a, "_mode", side_effect=fixture_mode))
+    def raw(self):
+        return "".join("BUG274_COMPAT_START\ttask=BUG274-DIRECT-EDIT-GUARD-20261204-73b2d8a4\tcase=r%d\tnonce=%s\tpid=12345\nBUG274_COMPAT_RESULT\tcase=R%d\tstatus=PASS\nBUG274_COMPAT_CLEANUP\ttask=BUG274-DIRECT-EDIT-GUARD-20261204-73b2d8a4\tpath=%s/r%d-%s\tstatus=PASS\n" % (i, self.nonce, i, self.base/"core5", i, self.nonce) for i in range(1,7))
+    def test_exact_pins_and_private_cargo_namespace(self):
+        rows=self.a.f05_sources(ROOT)
+        self.assertIn("crates/latexide-core/src/workspace_document_close.rs", rows)
+        self.assertIn("crates/latexide-core/tests/document_close_recovery.rs", rows)
+        row=self.a.core5_fixture_observation(self.base,"cargo",self.nonce,self.raw())
+        self.assertEqual(row["result_ids"],list(self.a.CORE5_RESULT_IDS))
+        self.assertEqual(self.a.core5_fixture_environment(self.base,"normal-0",self.nonce),{})
+    def test_zero_missing_duplicate_foreign_nonce_and_failure_refused(self):
+        raw=self.raw()
+        for bad in ("",raw.replace("case=R6\tstatus=PASS","case=R5\tstatus=PASS"),raw+raw,raw+"BUG274_COMPAT_RESULT\tcase=R7\tstatus=PASS\n",raw+"BUG274_COMPAT_RESULT\tcase=X\tstatus=PASS\n",
+                    raw.replace(self.nonce,"b"*64),raw+"BUG274_COMPAT_CLEANUP\tstatus=FAIL\n"):
+            with self.subTest(raw=bad), self.assertRaises(ValueError):
+                self.a.core5_fixture_observation(self.base,"cargo",self.nonce,bad)
+    def test_wrong_mode_symlink_and_unclean_fixture_refused(self):
+        root=self.base/"core5";root.chmod(0o755)
+        self.core5_mode = 0o755  # Explicit Windows model fault; POSIX still uses stat.
+        with self.assertRaises(ValueError):self.a.core5_fixture_environment(self.base,"cargo",self.nonce)
+        root.chmod(0o700);self.core5_mode = 0o700
+        (root/"unexpected").write_bytes(b"inert retained own fixture")
+        with self.assertRaises(ValueError):self.a.core5_fixture_observation(self.base,"cargo",self.nonce,self.raw())
+        alias=self.base/"alias";alias.symlink_to(self.base,target_is_directory=True)
+        with self.assertRaises(ValueError):self.a.core5_fixture_environment(alias,"cargo",self.nonce)

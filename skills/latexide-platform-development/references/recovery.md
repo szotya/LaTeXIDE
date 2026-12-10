@@ -212,3 +212,12 @@ Rebind the manifest after reading it. Missing, unknown or late-mutated data
 fails closed. Do not discard fixture rows or raise the proof quota to fit them.
 Exercise a large inventory and late manifest mutation in the inert model;
 retain historical inline proofs with their original adapter/source identity.
+
+
+## Core5 guarded document close and local shared qualification — 2026-12-10 (UNAPPLIED publication candidate)
+
+Guard document close with the current authoritative Workspace owner/lifecycle correlation and exact expected revision. The lifecycle string is correlation, not an authentication capability. Refuse dirty documents and exhausted revisions atomically. Release clean documents without shared history; retain only clean history-reachable documents and charge active plus retained current/saved text to the same declared source quota. Shared Undo/Redo reopens retained documents only after slot, history, Unicode/encoding and quota validation; Save remains explicit.
+
+Persist closed-document state and the monotonic fresh-revision floor through the private recovery format without changing frozen wire/C ABI shapes. Accept legacy checkpoints through verified migration and validate unknown/duplicate/invalid private extensions; never reuse an old released-document revision for new disk content. Keep transaction/revision overflow refusal, all recovery rollback/uncertain-state guards and matching-free/StopJoin contracts. Core-only close qualification does not expose a Runtime/native tab-closing API.
+
+Use the maintained shared entrypoint to provision the declared P01/P02 source/nonce/fixture catalog and exact Core5 six-case Cargo namespace. Admit no missing, zero, duplicate, foreign or unclean result. Record normal libraries, unit/integration images, unique methods, Cargo/normal observations and nested parent cases separately. A separately retained witness is not a new bootstrap; documentation changes need a new full-source identity and fresh hosted exact-HEAD checks. Keep dated commands/results in the handoff/ledger. Local Mac Core/shared results are not GUI/AX/Windows/Linux/security/release or whole-issue acceptance.

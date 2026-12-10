@@ -1592,8 +1592,8 @@ def main():
         return 1
 
 
-F05_PATHS = ('crates/latexide-core/src/workspace.rs', 'crates/latexide-core/src/services/recovery/runtime_binding.rs', 'crates/latexide-core/src/services/recovery/ffi_runtime_tests.rs', 'crates/latexide-core/src/services/recovery/runtime_delta.rs', 'crates/latexide-core/src/services/recovery/review_followup_tests.rs', 'crates/latexide-ffi/src/runtime.rs', 'crates/latexide-core/src/services/recovery/pr68_runtime_tests.rs')
-F05_SOURCE_PINS = {'crates/latexide-core/src/workspace.rs': {'sha256': '5051f10836ef80804ca935fb1ed716d0a26ab0951c2dc0394238c0b6f15538f7', 'bytes': 33620, 'mode': 420}, 'crates/latexide-core/src/services/recovery/runtime_binding.rs': {'sha256': '7df61324995d08e70c398bbb733033668c2fef3310f8f21660f26fa08b1aa01f', 'bytes': 35641, 'mode': 420}, 'crates/latexide-core/src/services/recovery/ffi_runtime_tests.rs': {'sha256': '9a199bb837ecb7dc158268f119f2c896c5192e9d1c75d72e34d68afbc5528a63', 'bytes': 4267, 'mode': 420}, 'crates/latexide-core/src/services/recovery/runtime_delta.rs': {'sha256': 'f69383c812bde8f4c475d7476edbf0bf65133d7cdd8488fc1d1c6d98508fbbd2', 'bytes': 24112, 'mode': 420}, 'crates/latexide-core/src/services/recovery/review_followup_tests.rs': {'sha256': 'da03dfc7fc3ee756822fba929cef3da68f6f90c7e8138b9f48e3e6f5e0423f9b', 'bytes': 22944, 'mode': 420}, 'crates/latexide-ffi/src/runtime.rs': {'sha256': 'dc7dff5da25bcf0ef4bffa204e94a945a55e21031540387d0fedef6ef050c3ff', 'bytes': 20462, 'mode': 420}, 'crates/latexide-core/src/services/recovery/pr68_runtime_tests.rs': {'sha256': 'bdce3dfa5fa70cdc87fea1f7a3feab4fe1490c7f04daa11f9e2193774f1c4b9c', 'bytes': 40761, 'mode': 420}}
+F05_PATHS = ('crates/latexide-core/src/workspace.rs', 'crates/latexide-core/src/services/recovery/runtime_binding.rs', 'crates/latexide-core/src/services/recovery/ffi_runtime_tests.rs', 'crates/latexide-core/src/services/recovery/runtime_delta.rs', 'crates/latexide-core/src/services/recovery/review_followup_tests.rs', 'crates/latexide-ffi/src/runtime.rs', 'crates/latexide-core/src/workspace_document_close.rs', 'crates/latexide-core/tests/document_close_recovery.rs', 'crates/latexide-core/src/services/recovery/pr68_runtime_tests.rs')
+F05_SOURCE_PINS = {'crates/latexide-core/src/workspace.rs': {'sha256': 'a5f02c3f95c79bc77cc855ed1bab95602f74bb98aa1aab352c51119181897d02', 'bytes': 37217, 'mode': 420}, 'crates/latexide-core/src/services/recovery/runtime_binding.rs': {'sha256': 'd6a6a5c3b8d571d1661d2b629f2e1769277926c0b8b3e1dc4b665b936fbb6876', 'bytes': 38004, 'mode': 420}, 'crates/latexide-core/src/services/recovery/ffi_runtime_tests.rs': {'sha256': '9a199bb837ecb7dc158268f119f2c896c5192e9d1c75d72e34d68afbc5528a63', 'bytes': 4267, 'mode': 420}, 'crates/latexide-core/src/services/recovery/runtime_delta.rs': {'sha256': 'eedfe6e0335d3623a70ebf2fe05a2a1a0adbc0e6874852c75cd60fe38d1c88f4', 'bytes': 24470, 'mode': 420}, 'crates/latexide-core/src/services/recovery/review_followup_tests.rs': {'sha256': 'da03dfc7fc3ee756822fba929cef3da68f6f90c7e8138b9f48e3e6f5e0423f9b', 'bytes': 22944, 'mode': 420}, 'crates/latexide-ffi/src/runtime.rs': {'sha256': 'dc7dff5da25bcf0ef4bffa204e94a945a55e21031540387d0fedef6ef050c3ff', 'bytes': 20462, 'mode': 420}, 'crates/latexide-core/src/services/recovery/pr68_runtime_tests.rs': {'sha256': 'bdce3dfa5fa70cdc87fea1f7a3feab4fe1490c7f04daa11f9e2193774f1c4b9c', 'bytes': 40761, 'mode': 420}, 'crates/latexide-core/src/workspace_document_close.rs': {'sha256': '00596788c4d3d2c8e7031344cdda62bff9a803ea631f9f8364224a94d02ae445', 'bytes': 3712, 'mode': 420}, 'crates/latexide-core/tests/document_close_recovery.rs': {'sha256': '45a8057b2aaf38c0551a91e15bc0e98e34d5e565da1cd98752342fc1a79430d2', 'bytes': 30751, 'mode': 420}}
 
 
 F05_ENV = ("P00_PR68_TASK_ROOT", "P00_PR68_ROOT", "P00_PR68_NONCE")
@@ -1652,6 +1652,44 @@ def _f05_spec(root, phase, context, command, binary, nonce):
         "source_sha256": context["source_sha256"], "command": command, "binary": binary,
         "tool": context["tool"], "nonce": nonce, "sources": f05_sources(root)}
 
+CORE5_FIXTURE_ENV = ("BUG274_COMPAT_ROOT", "BUG274_COMPAT_NONCE")
+CORE5_RESULT_IDS = tuple("R%d" % n for n in range(1, 7))
+
+
+def core5_fixture_environment(directory, phase, nonce):
+    """The Cargo integration target gets a fresh private namespace only once."""
+    if phase != "cargo":
+        return {}
+    require(type(nonce) is str and re.fullmatch("[0-9a-f]{64}", nonce), "Core5 nonce")
+    path = Path(directory) / "core5"
+    _directory_binding(path, True, owner=Path(directory))
+    require(not path.is_symlink() and path.resolve(strict=True) == path,
+            "Core5 canonical private fixture")
+    return {"BUG274_COMPAT_ROOT": str(path), "BUG274_COMPAT_NONCE": nonce}
+
+
+def core5_fixture_observation(directory, phase, nonce, raw):
+    if phase != "cargo":
+        return None
+    env = core5_fixture_environment(directory, phase, nonce)
+    results = re.findall(r"BUG274_COMPAT_RESULT\tcase=([^\t\r\n]+)\tstatus=([^\t\r\n]+)", raw)
+    require(Counter(results) == Counter((case, "PASS") for case in CORE5_RESULT_IDS), "Missing/duplicate/unknown Core5 outcome")
+    require(not re.search(r"BUG274_COMPAT_(?:RESULT|CLEANUP)[^\r\n]*status=(?:FAIL|REFUSED)", raw),
+            "Core5 result or cleanup refusal")
+    starts = re.findall(r"BUG274_COMPAT_START\ttask=BUG274-DIRECT-EDIT-GUARD-20261204-73b2d8a4\tcase=([^\t\r\n]+)\tnonce=([0-9a-f]{64})\tpid=([0-9]+)(?=[\r\n])", raw)
+    require({case.split("-")[0] for case, _, _ in starts} == {"r%d" % n for n in range(1, 7)}
+            and all(n == nonce and int(pid) > 0 for _, n, pid in starts),
+            "Core5 process/nonce marker")
+    require(len({pid for _, _, pid in starts}) == 1, "Core5 integration image process changed")
+    cleanup = re.findall(r"BUG274_COMPAT_CLEANUP\ttask=BUG274-DIRECT-EDIT-GUARD-20261204-73b2d8a4\tpath=([^\r\n]+)\tstatus=PASS(?=[\r\n])", raw)
+    wanted = [str(Path(env["BUG274_COMPAT_ROOT"]) / (case + "-" + nonce)) for case, _, _ in starts]
+    require(Counter(cleanup) == Counter(wanted), "Core5 missing/foreign/duplicate cleanup")
+    require(not any(Path(env["BUG274_COMPAT_ROOT"]).iterdir()), "Core5 own cleanup incomplete")
+    return {"environment": env, "fixture": _directory_binding(Path(env["BUG274_COMPAT_ROOT"]), True, owner=Path(directory)),
+            "result_ids": list(CORE5_RESULT_IDS), "raw_sha256": hashlib.sha256(raw.encode("utf-8")).hexdigest(),
+            "image_pid_marker": int(starts[0][2]), "role": "Cargo integration target; not a separate Runtime or C ABI cohort"}
+
+
 def f05_create(root, directory, phase, context, command, binary=None, nonce=None):
     if f05_sources(root) is None:
         return None
@@ -1660,12 +1698,15 @@ def f05_create(root, directory, phase, context, command, binary=None, nonce=None
     spec = _f05_spec(root, phase, context, command, binary, nonce)
     directory.mkdir(mode=0o700)  # exclusive; never reuse an earlier phase
     (directory / "tmp").mkdir(mode=0o700)
+    if phase == "cargo":
+        (directory / "core5").mkdir(mode=0o700)
     marker = directory / "NAMESPACE.json"
     with marker.open("x", encoding="utf-8", newline="\n") as f:
         json.dump(spec, f, sort_keys=True); f.write("\n")
     marker.chmod(0o600)
     return {"environment": {"P00_PR68_TASK_ROOT": str(directory),
-        "P00_PR68_ROOT": str(directory / "tmp"), "P00_PR68_NONCE": nonce},
+        "P00_PR68_ROOT": str(directory / "tmp"), "P00_PR68_NONCE": nonce,
+        **core5_fixture_environment(directory, phase, nonce)},
         "metadata": binding(marker), "spec": spec}
 
 def _f05_native_target(target):
@@ -1682,7 +1723,8 @@ def _f05_native_target(target):
 
 def _f05_inventory(directory):
     directory = Path(directory)
-    require({p.name for p in directory.iterdir()} == {"NAMESPACE.json", "tmp"}, "Unknown F05 namespace entry")
+    phase = read(directory / "NAMESPACE.json")["phase"]
+    require({p.name for p in directory.iterdir()} == {"NAMESPACE.json", "tmp"} | ({"core5"} if phase == "cargo" else set()), "Unknown F05 namespace entry")
     require({p.name for p in (directory / "tmp").iterdir()} == set(F05_CASE_IDS), "Missing/unknown F05 fixture case")
     files, directories, links, roles = {}, {}, {}, Counter()
     for base, ds, ns in os.walk(directory, followlinks=False):
@@ -1717,10 +1759,10 @@ def f05_observe(root, namespace, raw, directory, phase, context, command, binary
     require(type(namespace) is dict and set(namespace) == fields, "Missing/unknown F05 namespace proof")
     directory = Path(directory).resolve()
     env = namespace["environment"]
-    require(type(env) is dict and set(env) == set(F05_ENV), "Missing/unknown F05 environment")
+    require(type(env) is dict and set(env) == set(F05_ENV) | (set(CORE5_FIXTURE_ENV) if phase == "cargo" else set()), "Missing/unknown F05 environment")
     if nonce is None: nonce = env["P00_PR68_NONCE"]
     require(same(env, {"P00_PR68_TASK_ROOT": str(directory), "P00_PR68_ROOT": str(directory / "tmp"),
-                      "P00_PR68_NONCE": nonce}), "F05 owner/nonce environment changed")
+                      "P00_PR68_NONCE": nonce, **core5_fixture_environment(directory, phase, nonce)}), "F05 owner/nonce environment changed")
     spec = _f05_spec(root, phase, context, command, binary, nonce)
     require(spec["sources"] is not None, "Unbound F05 namespace")
     _directory_binding(directory, True, owner=directory.parent)
@@ -1730,6 +1772,7 @@ def f05_observe(root, namespace, raw, directory, phase, context, command, binary
             and same(namespace["spec"], spec) and same(read(marker), spec), "F05 phase/source/tool/binary/marker changed")
     markers = re.findall(r"PR68_CASE\t([0-9a-f]{64})\t(r\d\d)(?=[\r\n])", raw)
     require(Counter(markers) == Counter((nonce, case) for case in F05_CASE_IDS), "Missing/zero/foreign/duplicate F05 case nonce")
+    core5_fixture_observation(directory, phase, nonce, raw)
     inventory = _f05_inventory(directory)
     inventory_path = directory.with_name(directory.name + ".inventory.json")
     if capture:
