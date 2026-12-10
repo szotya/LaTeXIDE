@@ -45,6 +45,16 @@ CHECKPOINT_FIXTURE = ("CheckpointWrite","CheckpointPartiallyWritten","Checkpoint
 RUNTIME_FIXTURE = ("edit_before_publish","edit_after_publish","save_intent_published",
                    "save_final_prepared","undo_after_save")
 
+def core5_inert_output(root, nonce):
+    """Use the producer's native Path spelling; the strict reader never aliases it."""
+    return "".join(
+        "BUG274_COMPAT_START\ttask=BUG274-DIRECT-EDIT-GUARD-20261204-73b2d8a4\tcase=r{case}\tnonce={nonce}\tpid=12345\n"
+        "BUG274_COMPAT_RESULT\tcase=R{case}\tstatus=PASS\n"
+        "BUG274_COMPAT_CLEANUP\ttask=BUG274-DIRECT-EDIT-GUARD-20261204-73b2d8a4\tpath={path}\tstatus=PASS\n".format(
+            case=case, nonce=nonce, path=Path(root) / f"r{case}-{nonce}")
+        for case in range(1, 7))
+
+
 class Model:
     """Only external execution/source-version inputs are substituted, not validators."""
     def __init__(self, test, adapter=None, verifier=None):
@@ -323,7 +333,7 @@ class F05Model(Model):
         (state/'runtime-state.bin').symlink_to(case/'own-outside-state.bin')
         raw = ''.join('PR68_CASE\t'+env['P00_PR68_NONCE']+'\t'+case+'\n' for case in self.a.F05_CASE_IDS)
         if 'BUG274_COMPAT_NONCE' in env:
-            raw += ''.join('BUG274_COMPAT_START\ttask=BUG274-DIRECT-EDIT-GUARD-20261204-73b2d8a4\tcase=r%d\tnonce=%s\tpid=12345\nBUG274_COMPAT_RESULT\tcase=R%d\tstatus=PASS\nBUG274_COMPAT_CLEANUP\ttask=BUG274-DIRECT-EDIT-GUARD-20261204-73b2d8a4\tpath=%s/r%d-%s\tstatus=PASS\n' % (i, env['BUG274_COMPAT_NONCE'], i, env['BUG274_COMPAT_ROOT'], i, env['BUG274_COMPAT_NONCE']) for i in range(1,7))
+            raw += core5_inert_output(env['BUG274_COMPAT_ROOT'], env['BUG274_COMPAT_NONCE'])
         return raw
 
     def execute(self,name,argv,cwd,log,timeout,env=None):
@@ -1670,7 +1680,7 @@ class Core5CurrentAdmissionTests(unittest.TestCase):
                 return actual_mode(path)
             self.enterContext(patch.object(self.a, "_mode", side_effect=fixture_mode))
     def raw(self):
-        return "".join("BUG274_COMPAT_START\ttask=BUG274-DIRECT-EDIT-GUARD-20261204-73b2d8a4\tcase=r%d\tnonce=%s\tpid=12345\nBUG274_COMPAT_RESULT\tcase=R%d\tstatus=PASS\nBUG274_COMPAT_CLEANUP\ttask=BUG274-DIRECT-EDIT-GUARD-20261204-73b2d8a4\tpath=%s/r%d-%s\tstatus=PASS\n" % (i, self.nonce, i, self.base/"core5", i, self.nonce) for i in range(1,7))
+        return core5_inert_output(self.base / "core5", self.nonce)
     def test_exact_pins_and_private_cargo_namespace(self):
         rows=self.a.f05_sources(ROOT)
         self.assertIn("crates/latexide-core/src/workspace_document_close.rs", rows)
@@ -1678,6 +1688,14 @@ class Core5CurrentAdmissionTests(unittest.TestCase):
         row=self.a.core5_fixture_observation(self.base,"cargo",self.nonce,self.raw())
         self.assertEqual(row["result_ids"],list(self.a.CORE5_RESULT_IDS))
         self.assertEqual(self.a.core5_fixture_environment(self.base,"normal-0",self.nonce),{})
+        # A different separator spelling must remain foreign, even when it
+        # happens to name the same Windows object through a permissive API.
+        native = str(self.base / "core5" / ("r1-" + self.nonce))
+        foreign = native.replace("\\", "/") if os.name == "nt" else native.replace("/", "\\")
+        self.assertNotEqual(native, foreign)
+        with self.assertRaisesRegex(ValueError, "missing/foreign/duplicate cleanup"):
+            self.a.core5_fixture_observation(self.base, "cargo", self.nonce,
+                self.raw().replace("path=" + native + "\t", "path=" + foreign + "\t"))
     def test_zero_missing_duplicate_foreign_nonce_and_failure_refused(self):
         raw=self.raw()
         for bad in ("",raw.replace("case=R6\tstatus=PASS","case=R5\tstatus=PASS"),raw+raw,raw+"BUG274_COMPAT_RESULT\tcase=R7\tstatus=PASS\n",raw+"BUG274_COMPAT_RESULT\tcase=X\tstatus=PASS\n",
