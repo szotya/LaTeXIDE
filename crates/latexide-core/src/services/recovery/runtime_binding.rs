@@ -48,12 +48,17 @@ pub struct RecoveryStatus {
 #[derive(Clone, PartialEq)]
 pub(crate) struct State {
     pub documents: BTreeMap<String, Document>,
+    pub closed_documents: BTreeMap<String, Document>,
+    pub fresh_revision_floor: u64,
     pub undo: VecDeque<HistoryEntry>,
     pub redo: Vec<HistoryEntry>,
     pub next_transaction: u64,
     pub pending_save: Option<String>,
 }
 impl State {
+    fn all_documents(&self) -> impl Iterator<Item = (&String, &Document)> {
+        self.documents.iter().chain(self.closed_documents.iter())
+    }
     fn checkpoint(&self, sequence: u64) -> (Checkpoint, Vec<Encoding>) {
         let docs = self
             .documents
@@ -84,8 +89,16 @@ impl State {
     }
     fn validate(&self) -> Result<()> {
         if self.documents.len() > crate::MAX_OPEN_DOCUMENTS
+            || self.closed_documents.len() > HISTORY_ENTRIES
+            || self.closed_documents.keys().any(|id| self.documents.contains_key(id))
+            || self.closed_documents.iter().any(|(id, d)| d.text != d.saved_text
+                || !self.undo.iter().chain(self.redo.iter()).any(|h| &h.document_id == id))
+            || self.all_documents().map(|(_, d)| d.text.len().max(d.saved_text.len())).sum::<usize>()
+                > crate::workspace::SOURCE_MEMORY_BYTES
             || self.undo.len() + self.redo.len() > HISTORY_ENTRIES
             || self.next_transaction == 0
+            || self.fresh_revision_floor == 0
+            || self.fresh_revision_floor == u64::MAX
         {
             return Err(bad("state bounds"));
         }
@@ -115,7 +128,7 @@ impl State {
             }
         }
         let mut bytes = 0usize;
-        for (id, d) in &self.documents {
+        for (id, d) in self.all_documents() {
             if !latexide_contracts::is_relative_path(id, false)
                 || id != &d.id
                 || d.revision == 0
@@ -136,7 +149,7 @@ impl State {
             }
         }
         for h in self.undo.iter().chain(self.redo.iter()) {
-            if !self.documents.contains_key(&h.document_id)
+            if !(self.documents.contains_key(&h.document_id) || self.closed_documents.contains_key(&h.document_id))
                 || h.transaction_id == 0
                 || h.transaction_id >= self.next_transaction
                 || h.origin.len() > 16384
@@ -164,8 +177,7 @@ impl State {
             (self.redo.iter().rev().collect::<Vec<_>>(), false),
         ] {
             let mut texts: BTreeMap<_, _> = self
-                .documents
-                .iter()
+                .all_documents()
                 .map(|(id, d)| (id.clone(), d.text.clone()))
                 .collect();
             for h in history {
@@ -207,22 +219,7 @@ impl State {
         let mut w = Writer(Vec::new());
         w.u64(self.next_transaction);
         w.string(self.pending_save.as_deref().unwrap_or(""))?;
-        w.u64(self.documents.len() as u64);
-        for d in self.documents.values() {
-            w.string(&d.id)?;
-            w.string(&d.text)?;
-            w.string(&d.saved_text)?;
-            w.u64(d.revision);
-            w.byte(u8::from(d.bom));
-            w.byte(u8::from(matches!(d.line_ending, LineEnding::Crlf)));
-            w.string(&d.last_origin)?;
-            w.u64(d.transaction_id);
-            w.byte(u8::from(d.disk_identity.is_some()));
-            if let Some((dev, ino)) = d.disk_identity {
-                w.u64(dev);
-                w.u64(ino);
-            }
-        }
+        write_documents(&mut w, &self.documents)?;
         for hs in [
             self.undo.iter().collect::<Vec<_>>(),
             self.redo.iter().collect::<Vec<_>>(),
@@ -240,6 +237,15 @@ impl State {
                 }
             }
         }
+        // Optional private extensions; legacy no-archive/floor bytes stay identical.
+        if !self.closed_documents.is_empty() {
+            w.string("closed-documents-v1")?;
+            write_documents(&mut w, &self.closed_documents)?;
+        }
+        if self.fresh_revision_floor != 1 {
+            w.string("document-revision-floor-v1")?;
+            w.u64(self.fresh_revision_floor);
+        }
         seal(b"LXSTATE1", w.0)
     }
     fn decode(bytes: &[u8], root: &Path) -> Result<Self> {
@@ -247,7 +253,90 @@ impl State {
         let next_transaction = r.u64()?;
         let p = r.string(4096)?;
         let pending_save = if p.is_empty() { None } else { Some(p) };
-        let n = r.count(crate::MAX_OPEN_DOCUMENTS)?;
+        let documents = read_documents(&mut r, root, crate::MAX_OPEN_DOCUMENTS)?;
+        let mut stacks = Vec::new();
+        for _ in 0..2 {
+            let n = r.count(HISTORY_ENTRIES)?;
+            let mut hs = Vec::new();
+            for _ in 0..n {
+                let document_id = r.string(4096)?;
+                let origin = r.string(16384)?;
+                let transaction_id = r.u64()?;
+                let n = r.count(1000)?;
+                let mut patches = Vec::new();
+                for _ in 0..n {
+                    let start = usize::try_from(r.u64()?).map_err(|_| bad("patch index"))?;
+                    let before = r.string(crate::MAX_FILE_BYTES)?;
+                    let after = r.string(crate::MAX_FILE_BYTES)?;
+                    patches.push(Patch {
+                        start,
+                        before,
+                        after,
+                    });
+                }
+                hs.push(HistoryEntry {
+                    document_id,
+                    origin,
+                    transaction_id,
+                    patches,
+                });
+            }
+            stacks.push(hs);
+        }
+        let mut closed_documents = BTreeMap::new();
+        let mut fresh_revision_floor = 1;
+        let mut saw_closed = false;
+        let mut saw_floor = false;
+        while r.at != r.b.len() {
+            match r.string(32)?.as_str() {
+                "closed-documents-v1" if !saw_closed => {
+                    saw_closed = true;
+                    closed_documents = read_documents(&mut r, root, HISTORY_ENTRIES)?;
+                }
+                "document-revision-floor-v1" if !saw_floor => {
+                    saw_floor = true;
+                    fresh_revision_floor = r.u64()?;
+                }
+                _ => return Err(bad("runtime state extension")),
+            }
+        }
+        r.end()?;
+        let redo = stacks.pop().unwrap();
+        let undo = stacks.pop().unwrap().into();
+        let s = Self {
+            documents,
+            closed_documents,
+            fresh_revision_floor,
+            undo,
+            redo,
+            next_transaction,
+            pending_save,
+        };
+        s.validate()?;
+        Ok(s)
+    }
+}
+fn write_documents(w: &mut Writer, documents: &BTreeMap<String, Document>) -> Result<()> {
+        w.u64(documents.len() as u64);
+        for d in documents.values() {
+            w.string(&d.id)?;
+            w.string(&d.text)?;
+            w.string(&d.saved_text)?;
+            w.u64(d.revision);
+            w.byte(u8::from(d.bom));
+            w.byte(u8::from(matches!(d.line_ending, LineEnding::Crlf)));
+            w.string(&d.last_origin)?;
+            w.u64(d.transaction_id);
+            w.byte(u8::from(d.disk_identity.is_some()));
+            if let Some((dev, ino)) = d.disk_identity {
+                w.u64(dev);
+                w.u64(ino);
+            }
+        }
+    Ok(())
+}
+fn read_documents(r: &mut Reader<'_>, root: &Path, limit: usize) -> Result<BTreeMap<String, Document>> {
+        let n = r.count(limit)?;
         let mut documents = BTreeMap::new();
         for _ in 0..n {
             let id = r.string(4096)?;
@@ -286,48 +375,7 @@ impl State {
                 return Err(bad("duplicate document"));
             }
         }
-        let mut stacks = Vec::new();
-        for _ in 0..2 {
-            let n = r.count(HISTORY_ENTRIES)?;
-            let mut hs = Vec::new();
-            for _ in 0..n {
-                let document_id = r.string(4096)?;
-                let origin = r.string(16384)?;
-                let transaction_id = r.u64()?;
-                let n = r.count(1000)?;
-                let mut patches = Vec::new();
-                for _ in 0..n {
-                    let start = usize::try_from(r.u64()?).map_err(|_| bad("patch index"))?;
-                    let before = r.string(crate::MAX_FILE_BYTES)?;
-                    let after = r.string(crate::MAX_FILE_BYTES)?;
-                    patches.push(Patch {
-                        start,
-                        before,
-                        after,
-                    });
-                }
-                hs.push(HistoryEntry {
-                    document_id,
-                    origin,
-                    transaction_id,
-                    patches,
-                });
-            }
-            stacks.push(hs);
-        }
-        r.end()?;
-        let redo = stacks.pop().unwrap();
-        let undo = stacks.pop().unwrap().into();
-        let s = Self {
-            documents,
-            undo,
-            redo,
-            next_transaction,
-            pending_save,
-        };
-        s.validate()?;
-        Ok(s)
-    }
+    Ok(documents)
 }
 fn bad(message: &str) -> CoreError {
     CoreError::new("recovery_corrupt", message)

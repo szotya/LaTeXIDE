@@ -175,7 +175,7 @@ class P02Fixtures(unittest.TestCase):
 
     def test_catalog_is_complete_and_absence_is_not_partial_success(self):
         m = Model(self)
-        self.assertEqual(len(m.a.catalog(m.root)), 16)
+        self.assertEqual(len(m.a.catalog(m.root)), 18)
         (m.root / m.a.NEW_PATHS[0]).unlink()
         with self.assertRaises((ValueError, OSError)): m.a.catalog(m.root)
         self.assertIsNone(m.a.catalog(m.target))
@@ -562,3 +562,18 @@ class P02VerifierHooks(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Core5CurrentPinTests(unittest.TestCase):
+    def test_frozen_current_pin_catalog_and_unrelated_rows_preserved(self):
+        a=module("p02_ci");rows=a.catalog(ROOT)
+        self.assertEqual(len(rows),18)
+        self.assertIn("crates/latexide-core/src/workspace_document_close.rs",rows)
+        self.assertIn("crates/latexide-core/tests/document_close_recovery.rs",rows)
+        # Independent literal for review6288881966 post-history baseline qualification.
+        self.assertEqual(rows["crates/latexide-core/src/workspace.rs"]["sha256"],"fa6508e6c751e6024a2af8d7526061138c9c30ef0ac1e04c490dce0564241218")
+    def test_missing_and_wrong_literal_pin_cannot_be_self_approved(self):
+        a=module("p02_ci")
+        for bad in ({k:v for k,v in a.SOURCE_PINS.items() if not k.endswith("workspace_document_close.rs")},
+                    {**a.SOURCE_PINS,"crates/latexide-core/src/workspace.rs":{**a.SOURCE_PINS["crates/latexide-core/src/workspace.rs"],"sha256":"0"*64}}):
+            with self.subTest(pins=bad),patch.object(a,"SOURCE_PINS",bad),self.assertRaises(ValueError):a.catalog(ROOT)

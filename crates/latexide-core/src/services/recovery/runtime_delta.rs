@@ -373,6 +373,13 @@ impl RuntimeRecovery {
     pub fn commit_change(&mut self, before: &State, after: &State) -> Result<()> {
         self.writable()?;
         self.verify_project_scope(&self.project_root)?;
+        // Archive transitions select a full checkpoint. Keep LXEDIT01 unchanged;
+        // ordinary active-document edits still use the existing incremental path.
+        if before.closed_documents != after.closed_documents
+            || before.fresh_revision_floor != after.fresh_revision_floor
+        {
+            return self.commit(after);
+        }
         let seq = self
             .status
             .sequence
