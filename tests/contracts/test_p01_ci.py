@@ -1702,6 +1702,20 @@ class Core5CurrentAdmissionTests(unittest.TestCase):
                     raw.replace(self.nonce,"b"*64),raw+"BUG274_COMPAT_CLEANUP\tstatus=FAIL\n"):
             with self.subTest(raw=bad), self.assertRaises(ValueError):
                 self.a.core5_fixture_observation(self.base,"cargo",self.nonce,bad)
+    def test_paired_duplicate_fixture_identity_refused_but_distinct_r4_allowed(self):
+        raw = self.raw()
+        lines = raw.splitlines(keepends=True)
+        start = next(line for line in lines if line.startswith("BUG274_COMPAT_START") and "case=r1\t" in line)
+        cleanup_path = str(self.base / "core5" / ("r1-" + self.nonce))
+        cleanup = next(line for line in lines if line.startswith("BUG274_COMPAT_CLEANUP") and "path=" + cleanup_path + "\t" in line)
+        with self.assertRaisesRegex(ValueError, "repeated fixture identity"):
+            self.a.core5_fixture_observation(self.base, "cargo", self.nonce, raw + start + cleanup)
+        start = next(line for line in lines if line.startswith("BUG274_COMPAT_START") and "case=r4\t" in line)
+        cleanup_path = str(self.base / "core5" / ("r4-" + self.nonce))
+        cleanup = next(line for line in lines if line.startswith("BUG274_COMPAT_CLEANUP") and "path=" + cleanup_path + "\t" in line)
+        distinct_path = str(self.base / "core5" / ("r4-zero-" + self.nonce))
+        distinct = start.replace("case=r4\t", "case=r4-zero\t") + cleanup.replace("path=" + cleanup_path + "\t", "path=" + distinct_path + "\t")
+        self.a.core5_fixture_observation(self.base, "cargo", self.nonce, raw + distinct)
     def test_wrong_mode_symlink_and_unclean_fixture_refused(self):
         root=self.base/"core5";root.chmod(0o755)
         self.core5_mode = 0o755  # Explicit Windows model fault; POSIX still uses stat.

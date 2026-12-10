@@ -595,7 +595,8 @@ impl Workspace {
     /// An uncertain provider publication remains selected and blocked; restoring
     /// caller memory here is deliberately not a durable rollback or a retry.
     fn history_change<T>(&mut self, action: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
-        self.observe_capture_change(|workspace| {
+        let open_before: BTreeSet<_> = self.documents.keys().cloned().collect();
+        let result = self.observe_capture_change(|workspace| {
             let before = if workspace.recovery.is_some() {
                 Some(workspace.recovery_state(None))
             } else {
@@ -610,7 +611,15 @@ impl Workspace {
                 }
             }
             result
-        })
+        });
+        if result.is_ok() {
+            // As with explicit Open, qualify saved disk metadata only after the
+            // durable history change succeeds. This never publishes a Save ACK.
+            let reopened: Vec<_> = self.documents.keys()
+                .filter(|id| !open_before.contains(*id)).cloned().collect();
+            for id in reopened { self.qualify_open_baseline(&id); }
+        }
+        result
     }
 
     pub fn undo(&mut self) -> Result<DocumentSnapshot> {

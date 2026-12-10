@@ -575,6 +575,51 @@ fn r3_retained_recovery_reopen_preserves_semantic_revision_and_shared_undo() {
         fs::read(fixture.project.join("main.tex")).unwrap(),
         b"saved"
     );
+    // Implicit Undo reopen must restore the qualified saved baseline even
+    // though its resulting buffer is dirty. Recovery did not mint a Save ACK.
+    let redone = recovered.redo().unwrap();
+    assert_eq!(redone.text, "saved");
+    assert!(!redone.dirty);
+    let lifecycle = recovered.document_lifecycle();
+    recovered.close_document("main.tex", redone.revision, &lifecycle).unwrap();
+    let implicit_undo = recovered.undo().unwrap();
+    assert_eq!(implicit_undo.text, "original");
+    assert!(implicit_undo.dirty);
+    assert!(implicit_undo.revision > redone.revision);
+    let capture = recovered.transaction_snapshot().unwrap();
+    let baselines = recovered.save_baselines_for_capture(&capture, "main.tex").unwrap();
+    assert_eq!(baselines.qualified_vfs_baseline().unwrap().content_sha256, raw_digest(b"saved"));
+    assert!(baselines.successful_save_ack().is_none());
+    let analysis = recovered.analysis_snapshot().unwrap();
+    let main = analysis.files.iter().find(|file| file.path == "main.tex").unwrap();
+    assert_eq!(main.utf8, b"original");
+    assert!(main.dirty);
+    assert_eq!(fs::read(fixture.project.join("main.tex")).unwrap(), b"saved");
+
+    // A real explicit Save preserves redo. Implicit Redo then reopens dirty
+    // text against that saved baseline without minting another Save event.
+    let saved_original = recovered.save_document("main.tex", implicit_undo.revision).unwrap();
+    assert!(!saved_original.dirty);
+    assert!(recovered.can_redo());
+    let capture = recovered.transaction_snapshot().unwrap();
+    let save_ack = recovered.save_baselines_for_capture(&capture, "main.tex")
+        .unwrap().successful_save_ack().cloned();
+    assert!(save_ack.is_some());
+    let lifecycle = recovered.document_lifecycle();
+    recovered.close_document("main.tex", saved_original.revision, &lifecycle).unwrap();
+    let implicit_redo = recovered.redo().unwrap();
+    assert_eq!(implicit_redo.text, "saved");
+    assert!(implicit_redo.dirty);
+    assert!(implicit_redo.revision > saved_original.revision);
+    let capture = recovered.transaction_snapshot().unwrap();
+    let baselines = recovered.save_baselines_for_capture(&capture, "main.tex").unwrap();
+    assert_eq!(baselines.qualified_vfs_baseline().unwrap().content_sha256, raw_digest(b"original"));
+    assert_eq!(baselines.successful_save_ack(), save_ack.as_ref());
+    let analysis = recovered.analysis_snapshot().unwrap();
+    let main = analysis.files.iter().find(|file| file.path == "main.tex").unwrap();
+    assert_eq!(main.utf8, b"saved");
+    assert!(main.dirty);
+    assert_eq!(fs::read(fixture.project.join("main.tex")).unwrap(), b"original");
     println!(
         "BUG274_COMPAT_RESULT\tcase=R3\tstatus=PASS\tretained_revision={}\tundo_revision={}",
         reopened.revision, undone.revision
