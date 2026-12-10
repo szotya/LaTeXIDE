@@ -570,7 +570,8 @@ class Core5CurrentPinTests(unittest.TestCase):
         self.assertEqual(len(rows),18)
         self.assertIn("crates/latexide-core/src/workspace_document_close.rs",rows)
         self.assertIn("crates/latexide-core/tests/document_close_recovery.rs",rows)
-        self.assertEqual(rows["crates/latexide-core/src/workspace.rs"]["sha256"],"a5f02c3f95c79bc77cc855ed1bab95602f74bb98aa1aab352c51119181897d02")
+        # Independent literal for review6288881966 post-history baseline qualification.
+        self.assertEqual(rows["crates/latexide-core/src/workspace.rs"]["sha256"],"fa6508e6c751e6024a2af8d7526061138c9c30ef0ac1e04c490dce0564241218")
     def test_missing_and_wrong_literal_pin_cannot_be_self_approved(self):
         a=module("p02_ci")
         for bad in ({k:v for k,v in a.SOURCE_PINS.items() if not k.endswith("workspace_document_close.rs")},
